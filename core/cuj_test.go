@@ -1142,12 +1142,12 @@ func TestCUJ_A3_ImageReachesAgent(t *testing.T) {
 		agent.mu.Lock()
 		n := len(agent.sessions)
 		agent.mu.Unlock()
-		if n > 0 {
+		if n > 0 && slices.Contains(plat.getSent(), "ok") {
 			break
 		}
 		select {
 		case <-deadline:
-			t.Fatal("agent never received the message with image")
+			t.Fatal("image upload did not reach a completed agent reply")
 		default:
 			time.Sleep(10 * time.Millisecond)
 		}
