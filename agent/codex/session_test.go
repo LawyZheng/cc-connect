@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"os"
@@ -373,6 +374,14 @@ func TestRefreshContextUsageFromRollout_UsesLastTokenCount(t *testing.T) {
 	}
 }
 
+const captureCodexArgsShell = "printf '%s\\n' \"$@\" > \"$CODEX_ARGS_FILE.tmp\" && mv \"$CODEX_ARGS_FILE.tmp\" \"$CODEX_ARGS_FILE\" || exit 1\n"
+
+const captureCodexArgsPowerShell = `
+$ErrorActionPreference = 'Stop'
+[IO.File]::WriteAllLines("$env:CODEX_ARGS_FILE.tmp", (fakeCodexArgs))
+[IO.File]::Move("$env:CODEX_ARGS_FILE.tmp", $env:CODEX_ARGS_FILE)
+`
+
 func TestSend_WithImages_PassesImageArgsAndDefaultPrompt(t *testing.T) {
 	workDir := t.TempDir()
 	binDir := filepath.Join(workDir, "bin")
@@ -382,11 +391,10 @@ func TestSend_WithImages_PassesImageArgsAndDefaultPrompt(t *testing.T) {
 
 	argsFile := filepath.Join(workDir, "args.txt")
 	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > \"$CODEX_ARGS_FILE\"\n" +
+		captureCodexArgsShell +
 		"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}'\n" +
 		"printf '%s\\n' '{\"type\":\"turn.completed\"}'\n"
-	powershellScript := `
-[IO.File]::WriteAllLines($env:CODEX_ARGS_FILE, (fakeCodexArgs))
+	powershellScript := captureCodexArgsPowerShell + `
 [Console]::Out.WriteLine('{"type":"thread.started","thread_id":"thread-1"}')
 [Console]::Out.WriteLine('{"type":"turn.completed"}')
 `
@@ -445,10 +453,9 @@ func TestSend_ResumeWithImages_PlacesSessionBeforeImageFlags(t *testing.T) {
 
 	argsFile := filepath.Join(workDir, "args.txt")
 	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > \"$CODEX_ARGS_FILE\"\n" +
+		captureCodexArgsShell +
 		"printf '%s\\n' '{\"type\":\"turn.completed\"}'\n"
-	powershellScript := `
-[IO.File]::WriteAllLines($env:CODEX_ARGS_FILE, (fakeCodexArgs))
+	powershellScript := captureCodexArgsPowerShell + `
 [Console]::Out.WriteLine('{"type":"turn.completed"}')
 `
 	writeFakeCodexScript(t, binDir, script, powershellScript)
@@ -493,12 +500,11 @@ func TestSend_UsesStdinForMultilinePrompt(t *testing.T) {
 	argsFile := filepath.Join(workDir, "args.txt")
 	stdinFile := filepath.Join(workDir, "stdin.txt")
 	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > \"$CODEX_ARGS_FILE\"\n" +
+		captureCodexArgsShell +
 		"cat > \"$CODEX_STDIN_FILE\"\n" +
 		"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-stdin\"}'\n" +
 		"printf '%s\\n' '{\"type\":\"turn.completed\"}'\n"
-	powershellScript := `
-[IO.File]::WriteAllLines($env:CODEX_ARGS_FILE, (fakeCodexArgs))
+	powershellScript := captureCodexArgsPowerShell + `
 [IO.File]::WriteAllText($env:CODEX_STDIN_FILE, [Console]::In.ReadToEnd())
 [Console]::Out.WriteLine('{"type":"thread.started","thread_id":"thread-stdin"}')
 [Console]::Out.WriteLine('{"type":"turn.completed"}')
@@ -670,10 +676,7 @@ func TestWriteFakeCodexScript_PreservesArgsWithSpaces(t *testing.T) {
 	}
 
 	argsFile := filepath.Join(workDir, "args.txt")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CODEX_ARGS_FILE\"\n"
-	powershellScript := `[IO.File]::WriteAllLines($env:CODEX_ARGS_FILE, (fakeCodexArgs))
-`
-	writeFakeCodexScript(t, binDir, script, powershellScript)
+	writeFakeCodexScript(t, binDir, "#!/bin/sh\n"+captureCodexArgsShell, captureCodexArgsPowerShell)
 	t.Setenv("CODEX_ARGS_FILE", argsFile)
 
 	cmd := exec.Command(filepath.Join(binDir, "codex"), "exec", "--cd", filepath.Join(workDir, "dir with spaces"), "-")
@@ -685,6 +688,64 @@ func TestWriteFakeCodexScript_PreservesArgsWithSpaces(t *testing.T) {
 	wantPath := filepath.Join(workDir, "dir with spaces")
 	if !containsSequence(args, []string{"exec", "--cd", wantPath, "-"}) {
 		t.Fatalf("args = %v, want path with spaces preserved as %q", args, wantPath)
+	}
+}
+
+func TestFakeCodexArgsCapture_PublishesOnlyCompleteFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell function to pause the fixture writer")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args.txt")
+	t.Setenv("CODEX_ARGS_FILE", argsFile)
+	// Pause the actual capture command after its first write, without changing
+	// the file opened by its stdout redirection.
+	writeFakeCodexScript(t, dir, `#!/bin/sh
+printf() {
+  format=$1
+  shift
+  command printf "$format" "$1"
+  shift
+  echo partial >&3
+  IFS= read -r release || return 1
+  command printf "$format" "$@"
+}
+exec 3>&1
+`+captureCodexArgsShell, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(dir, "codex"), "exec", "--json", "-")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		if cmd.ProcessState == nil {
+			_ = cmd.Wait()
+		}
+	}()
+	if signal, err := bufio.NewReader(out).ReadString('\n'); err != nil || signal != "partial\n" {
+		t.Fatalf("writer barrier = %q, %v", signal, err)
+	}
+	if _, err := os.Stat(argsFile); !os.IsNotExist(err) {
+		t.Fatalf("capture became visible before the writer finished: %v", err)
+	}
+	if _, err := in.Write([]byte("resume\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if args := waitForArgsFile(t, argsFile); strings.Join(args, " ") != "exec --json -" {
+		t.Fatalf("incomplete capture: %v", args)
 	}
 }
 
