@@ -16,7 +16,7 @@ func TestGatewayWebhook(t *testing.T) {
 		"token":        "secret",
 		"transport":    "gateway",
 		"base_url":     "http://127.0.0.1:1",
-		"listen":       ":0",
+		"listen":       "127.0.0.1:0",
 		"webhook_path": "/hook",
 	})
 
