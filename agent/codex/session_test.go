@@ -307,9 +307,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
   }
 }
 `
-	writeFakeCodexScript(t, binDir, script, powershellScript)
-
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if runtime.GOOS == "darwin" {
+		prepareNativeRuntimeConfigFixture(t, binDir, workDir)
+	} else {
+		writeFakeCodexScript(t, binDir, script, powershellScript)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
 
 	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", "", "")
 	if err != nil {
