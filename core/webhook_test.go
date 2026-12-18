@@ -102,3 +102,21 @@ func TestWebhookServer_DefaultValues(t *testing.T) {
 		t.Errorf("expected default path /hook, got %s", ws.path)
 	}
 }
+
+func TestWebhookRejectsBoundProjectsBeforeDispatch(t *testing.T) {
+	ws := NewWebhookServer(0, "", "/hook")
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("bound", &cujBoundAgent{}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	ws.RegisterEngine("bound", e)
+	for _, body := range []string{
+		`{"project":"bound","session_key":"test:chat:user","prompt":"ignore"}`,
+		`{"project":"bound","session_key":"test:chat:user","exec":"exit 1"}`,
+	} {
+		w := httptest.NewRecorder()
+		ws.handleHook(w, httptest.NewRequest(http.MethodPost, "/hook", bytes.NewBufferString(body)))
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("webhook returned %d, want 403", w.Code)
+		}
+	}
+}

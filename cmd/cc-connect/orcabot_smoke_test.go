@@ -1,0 +1,410 @@
+//go:build darwin && slack_smoke && !no_orcabot
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+type fixtureJSON = map[string]any
+
+func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
+	binary := os.Getenv("CC_ORCABOT_SMOKE_BINARY")
+	if !filepath.IsAbs(binary) {
+		t.Fatal("set CC_ORCABOT_SMOKE_BINARY to the absolute path of a slack_smoke build")
+	}
+	profile, err := os.MkdirTemp("/tmp", "cc-orca-smoke-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(profile)
+	endpoint := filepath.Join(profile, "r.sock")
+	runtime, err := net.Listen("unix", endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	write := func(path string, text []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, text, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta, _ := json.Marshal(fixtureJSON{"runtimeId": "synthetic-runtime", "pid": os.Getpid(),
+		"authToken": "synthetic-auth", "transports": []fixtureJSON{{"kind": "unix", "endpoint": endpoint}}})
+	write(filepath.Join(profile, "orca-runtime.json"), meta)
+
+	mutations := make(chan string, 8)
+	handles := make(chan string, 16)
+	driftRetries := make(chan string, 4)
+	driftInjected := false
+	fixtureErrors := make(chan string, 8)
+	var receipts = make(map[string]fixtureJSON)
+	var admitted []string
+	var mu sync.Mutex
+	go func() {
+		for {
+			conn, err := runtime.Accept()
+			if err != nil {
+				return
+			}
+			func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				var request fixtureJSON
+				if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&request); err != nil {
+					return
+				}
+				if request["authToken"] != "synthetic-auth" {
+					fixtureErrors <- "unexpected runtime authorization"
+					return
+				}
+				params, _ := request["params"].(map[string]any)
+				var result any
+				switch request["method"] {
+				case "status.get":
+					result = fixtureJSON{"capabilities": []string{"orchestration.contract.v1", "orchestration.replay-only-retry.v1"}}
+				case "bots.chats":
+					if params["botId"] != "bot" {
+						fixtureErrors <- "wrong Bot"
+					}
+					result = fixtureJSON{"chats": []fixtureJSON{{"id": "chat", "home": true, "closed": false}}}
+				case "agent.send":
+					id, _ := request["orchestrationRequestId"].(string)
+					mu.Lock()
+					receipt, known := receipts[id]
+					if !known {
+						epoch := "epoch"
+						if len(admitted) >= 6 {
+							epoch = "new-epoch"
+						}
+						receipt = fixtureJSON{"v": 1, "kind": "chat", "requestId": id, "orcaSessionId": "chat", "delivery": "admitted_queued",
+							"chat": fixtureJSON{"sessionId": "chat", "operationId": id, "fingerprint": id,
+								"commandFingerprint": "command", "epoch": epoch, "fence": 3}}
+						receipts[id] = receipt
+						admitted = append(admitted, id)
+					}
+					first := len(receipts) == 1
+					mu.Unlock()
+					if known && (request["orchestrationContractVersion"] != float64(2) || !first) {
+						fixtureErrors <- "ambiguous recovery did not use replay-only"
+					}
+					if !known {
+						mutations <- id
+						text, _ := params["text"].(string)
+						_, handle, _ := strings.Cut(text, "capability (never include in a reply): ")
+						handles <- handle
+						if first {
+							return // Lose the response after durable fake admission.
+						}
+					}
+					result = fixtureJSON{"status": "accepted", "receipt": receipt}
+				case "agent.wait":
+					if len(admitted) == 7 && driftInjected {
+						driftRetries <- params["requestId"].(string)
+					}
+					result = fixtureJSON{"requestId": params["requestId"], "orcaSessionId": "chat", "status": "done", "turn": "own", "outcome": "success"}
+				case "agentSession.history":
+					switch {
+					case len(admitted) >= 9:
+						result = syntheticBudgetPage(params)
+					case len(admitted) == 6:
+						result = fixtureJSON{"ok": true, "page": fixtureJSON{
+							"sessionId": "chat", "epoch": "new-epoch", "direction": "tail", "fence": 4,
+							"liveCursor": fixtureJSON{"epoch": "new-epoch", "sequence": 0},
+							"hasOlder":   false, "hasNewer": false, "items": []fixtureJSON{},
+							"submissions": []fixtureJSON{}, "removedItemIds": []string{},
+						}}
+					case len(admitted) >= 7:
+						result = syntheticJournal(admitted[6:], params)
+						if len(admitted) == 7 && params["direction"] == "before" && !driftInjected {
+							page := result.(fixtureJSON)["page"].(fixtureJSON)
+							cursor := page["liveCursor"].(fixtureJSON)
+							cursor["sequence"] = cursor["sequence"].(int) + 1
+							page["fence"] = 5
+							driftInjected = true
+						}
+					default:
+						result = syntheticJournal(admitted, params)
+					}
+					if len(admitted) >= 7 {
+						page := result.(fixtureJSON)["page"].(fixtureJSON)
+						page["epoch"] = "new-epoch"
+						page["liveCursor"].(fixtureJSON)["epoch"] = "new-epoch"
+						if window, ok := page["window"].(fixtureJSON); ok {
+							window["nextCursor"].(fixtureJSON)["epoch"] = "new-epoch"
+						}
+					}
+				default:
+					fixtureErrors <- "unexpected runtime method"
+					return
+				}
+				_ = json.NewEncoder(conn).Encode(fixtureJSON{"ok": true, "id": request["id"], "result": result,
+					"_meta": fixtureJSON{"runtimeId": "synthetic-runtime"}})
+			}()
+		}
+	}()
+
+	connections := make(chan *websocket.Conn, 3)
+	posted := make(chan string, 8)
+	acks := make(chan string, 8)
+	serve := http.NewServeMux()
+	serve.HandleFunc("/apps.connections.open", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "url": "ws://" + r.Host + "/socket"})
+	})
+	serve.HandleFunc("/socket", func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
+			return r.Header.Get("Origin") == "https://api.slack.com"
+		}}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteJSON(fixtureJSON{"type": "hello"})
+		connections <- conn
+		for {
+			var ack fixtureJSON
+			if conn.ReadJSON(&ack) != nil {
+				return
+			}
+			if id, ok := ack["envelope_id"].(string); ok && id != "" {
+				acks <- id
+			}
+		}
+	})
+	serve.HandleFunc("/chat.postMessage", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("channel") != "DTEST" || (r.FormValue("text") != "verified final" && r.FormValue("text") != "later report") {
+			fixtureErrors <- "post text or destination differs"
+		}
+		posted <- r.FormValue("thread_ts")
+		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": "DTEST", "ts": "1700000010.000001"})
+	})
+	slack := httptest.NewServer(serve)
+	defer slack.Close()
+
+	config := filepath.Join(profile, "test.toml")
+	write(config, []byte(fmt.Sprintf(`data_dir = %q
+[[projects]]
+name = "fixture"
+[projects.agent]
+type = "orcabot"
+[projects.agent.options]
+bot_id = "bot"
+chat_id = "chat"
+orca_profile = %q
+slack_app = "ATEST"
+slack_team = "TTEST"
+slack_dm = "DTEST"
+slack_owner = "UTEST"
+owner_reports = true
+[[projects.platforms]]
+type = "slack"
+[projects.platforms.options]
+bot_token = "xoxb-fixture"
+app_token = "xapp-fixture"
+allow_from = "UTEST"
+`, filepath.Join(profile, "cc"), profile)))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+	defer cancel()
+	start := func() *exec.Cmd {
+		cmd := exec.CommandContext(ctx, binary, "-config", config)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + profile, "CC_SLACK_SMOKE_URL=" + slack.URL + "/"}
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		return cmd
+	}
+	send := func(conn *websocket.Conn, envelope, ts, thread string) {
+		t.Helper()
+		err := conn.WriteJSON(fixtureJSON{"type": "events_api", "envelope_id": envelope, "payload": fixtureJSON{
+			"type": "event_callback", "team_id": "TTEST", "api_app_id": "ATEST", "event_id": "Ev" + envelope,
+			"event": fixtureJSON{"type": "message", "channel_type": "im", "channel": "DTEST", "user": "UTEST",
+				"text": "input", "ts": ts, "thread_ts": thread},
+		}})
+		if err != nil || smokeReceive(t, ctx, acks) != envelope {
+			t.Fatalf("socket message was not acknowledged: %v", err)
+		}
+	}
+	first := start()
+	socket := smokeReceive(t, ctx, connections)
+	send(socket, "First", "1700000002.000001", "1700000001.000001")
+	if smokeReceive(t, ctx, mutations) == "" {
+		t.Fatal("missing initial request ID")
+	}
+	_ = first.Process.Kill()
+	_ = first.Wait()
+	start()
+	socket = smokeReceive(t, ctx, connections)
+	send(socket, "Duplicate", "1700000002.000001", "1700000001.000001")
+	if got := smokeReceive(t, ctx, posted); got != "1700000001.000001" {
+		t.Fatalf("restart lost first thread: %s", got)
+	}
+	handle := smokeReceive(t, ctx, handles)
+	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(profile, "cc", "run", "api.sock"))
+		},
+	}}
+	report := func(handle, text string, want int) {
+		body, _ := json.Marshal(fixtureJSON{"project": "fixture", "handle": handle, "report_id": "later", "text": text})
+		res, err := client.Post("http://unix/bound/report", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != want {
+			t.Fatalf("report returned %d, want %d", res.StatusCode, want)
+		}
+	}
+	send(socket, "Second", "1700000004.000001", "1700000003.000001")
+	_ = smokeReceive(t, ctx, mutations)
+	if got := smokeReceive(t, ctx, posted); got != "1700000003.000001" {
+		t.Fatalf("second turn lost its thread: %s", got)
+	}
+	report(handle+"wrong", "later report", http.StatusForbidden)
+	report(handle, "later report", http.StatusAccepted)
+	report(handle, "later report", http.StatusAccepted)
+	if got := smokeReceive(t, ctx, posted); got != "1700000001.000001" {
+		t.Fatalf("continuation lost the original thread: %s", got)
+	}
+
+	report(handle, "conflicting report", http.StatusForbidden)
+
+	// Both terminal rejections must leave the queue so the top-level DM can finish.
+	for _, event := range []struct{ id, ts string }{
+		{"Oversized", "1700000005.000001"}, {"Ambiguous", "1700000006.000001"}, {"TopLevel", "1700000007.000001"},
+	} {
+		send(socket, event.id, event.ts, "")
+		_ = smokeReceive(t, ctx, mutations)
+	}
+	if got := smokeReceive(t, ctx, posted); got != "" {
+		t.Fatalf("top-level DM unexpectedly sent to thread %s", got)
+	}
+	select {
+	case extra := <-posted:
+		t.Fatalf("unexpected extra Slack post to %q", extra)
+	default:
+	}
+
+	send(socket, "Reset", "1700000008.000001", "1700000001.000001")
+	_ = smokeReceive(t, ctx, mutations)
+	send(socket, "Drift", "1700000009.000001", "1700000003.000001")
+	driftID := smokeReceive(t, ctx, mutations)
+	if got := smokeReceive(t, ctx, driftRetries); got != driftID {
+		t.Fatalf("page drift reconciled request %q, want %q", got, driftID)
+	}
+	if got := smokeReceive(t, ctx, posted); got != "1700000003.000001" {
+		t.Fatalf("cursor drift or reset posted to unexpected destination %q", got)
+	}
+	send(socket, "AfterDrift", "1700000010.000001", "")
+	_ = smokeReceive(t, ctx, mutations)
+	if got := smokeReceive(t, ctx, posted); got != "" {
+		t.Fatalf("following top-level message posted to unexpected thread %q", got)
+	}
+
+	for _, event := range []struct{ id, ts string }{
+		{"Budget", "1700000011.000001"}, {"AfterBudget", "1700000012.000001"},
+	} {
+		send(socket, event.id, event.ts, "")
+		_ = smokeReceive(t, ctx, mutations)
+	}
+
+	select {
+	case err := <-fixtureErrors:
+		t.Fatal(err)
+	default:
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(receipts) != 10 {
+		t.Fatal("redelivery created an extra Orca operation")
+	}
+}
+
+func smokeReceive[T any](t *testing.T, ctx context.Context, values <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-values:
+		return v
+	case <-ctx.Done():
+		t.Fatalf("fixture timed out at expected %T event", *new(T))
+		return *new(T)
+	}
+}
+
+func syntheticJournal(admitted []string, params fixtureJSON) fixtureJSON {
+	item := func(id string, seq int, scope string, body fixtureJSON) fixtureJSON {
+		return fixtureJSON{"itemId": id, "sequence": seq, "revision": 1, "observedAt": 1, "turnScope": fixtureJSON{"kind": "turn", "turnItemId": scope}, "body": body}
+	}
+	message := func(text string) fixtureJSON {
+		return fixtureJSON{"kind": "message", "role": "assistant", "blocks": []fixtureJSON{{"type": "text", "text": text}}}
+	}
+	var items, submissions []fixtureJSON
+	seq := 0
+	for index, id := range admitted {
+		final := message("verified final")
+		if index == 2 {
+			final = message(strings.Repeat("a", 3001))
+		}
+		if index == 3 {
+			final["blocks"] = []fixtureJSON{{"type": "image"}}
+		}
+		items = append(items,
+			item("orca:dispatch-"+id, seq+1, "turn-"+id, fixtureJSON{"kind": "message", "role": "user", "blocks": []fixtureJSON{{"type": "text", "text": "input"}}}),
+			item("turn-"+id, seq+2, "", fixtureJSON{"kind": "turn", "turnId": "turn-" + id,
+				"userItemId": "provider-" + id, "state": "completed", "outcome": "success"}),
+			item("final-"+id, seq+3, "turn-"+id, final))
+		submissions = append(submissions, fixtureJSON{"clientMessageId": "dispatch-" + id, "queuedMessageId": id,
+			"payloadFingerprint": id, "dispatchState": "accepted", "handoverRecorded": true, "acceptedSequence": seq + 1,
+			"handedOverAt": 100, "submittedAt": 99, "fence": 4, "providerItemId": "provider-" + id})
+		seq += 3
+	}
+	items = append(items, item("unrelated", seq+1, "unrelated-turn", message("must never be posted")))
+	page := fixtureJSON{"sessionId": "chat", "epoch": "epoch", "direction": params["direction"],
+		"fence": 4, "liveCursor": fixtureJSON{"epoch": "epoch", "sequence": seq + 1}, "removedItemIds": []string{}}
+	if params["direction"] == "tail" {
+		page["items"], page["submissions"] = items[len(items)-1:], []fixtureJSON{}
+		page["window"] = fixtureJSON{"nextCursor": fixtureJSON{"epoch": "epoch", "sequence": seq + 1}}
+		page["hasOlder"], page["hasNewer"] = true, false
+	} else {
+		page["items"], page["submissions"] = items[:len(items)-1], submissions
+		page["hasOlder"], page["hasNewer"] = false, true
+	}
+	return fixtureJSON{"ok": true, "page": page}
+}
+
+func syntheticBudgetPage(params fixtureJSON) fixtureJSON {
+	seq := 100
+	tail := params["direction"] == "tail"
+	if !tail {
+		seq = int(params["cursor"].(map[string]any)["sequence"].(float64)) - 1
+	}
+	return fixtureJSON{"ok": true, "page": fixtureJSON{
+		"sessionId": "chat", "epoch": "epoch", "direction": params["direction"], "fence": 4,
+		"liveCursor": fixtureJSON{"epoch": "epoch", "sequence": 100},
+		"window":     fixtureJSON{"nextCursor": fixtureJSON{"epoch": "epoch", "sequence": seq}},
+		"hasOlder":   true, "hasNewer": !tail, "removedItemIds": []string{}, "submissions": []fixtureJSON{},
+		"items": []fixtureJSON{{"itemId": fmt.Sprintf("old-%d", seq), "sequence": seq, "revision": 1, "observedAt": 1,
+			"body": fixtureJSON{"kind": "message", "role": "assistant", "blocks": []fixtureJSON{{"type": "text", "text": "old"}}}}},
+	}}
+}

@@ -2327,3 +2327,27 @@ func TestCUJ_STREAM1_StreamingResumesAfterPermissionPrompt(t *testing.T) {
 	}
 }
 
+
+type cujBoundAgent struct{ cujAgent }
+
+func (*cujBoundAgent) BindPlatform(context.Context, BoundPlatform) (BoundIngress, error) {
+	return func(BoundOrigin, string) error { return nil }, nil
+}
+func (*cujBoundAgent) StartBound() {}
+func (*cujBoundAgent) SubmitReport(string, string, string) error {
+	return errors.New("test callback unavailable")
+}
+
+// Generic CC messages do not have authenticated platform route provenance.
+func TestCUJ_D20_BoundAgentRejectsGenericIngress(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	agent := &cujBoundAgent{}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	for _, text := range []string{"/help", "unbound ordinary text", "/new"} {
+		e.ReceiveMessage(p, &Message{SessionKey: "test:user", UserID: "user", Content: text})
+		if got := p.getSent(); len(got) != 0 {
+			t.Fatalf("generic ingress responded after %q: %v", text, got)
+		}
+	}
+}

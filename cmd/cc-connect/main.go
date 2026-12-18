@@ -202,6 +202,9 @@ type providerWiringResult struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "report-mcp" {
+		os.Exit(runReportMCP(os.Args[2:]))
+	}
 	checkUpdateAsync()
 
 	// Handle subcommands before flag parsing
