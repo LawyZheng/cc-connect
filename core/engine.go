@@ -329,6 +329,8 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	boundStopOnce         sync.Once
+	boundStopErr          error
 	name                  string
 	agent                 Agent
 	platforms             []Platform
@@ -712,6 +714,9 @@ func (pp *pendingPermission) resolve() {
 }
 
 func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath string, lang Language) *Engine {
+	if _, bound := ag.(BoundAgent); bound {
+		sessionStorePath = ""
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
 		name:                  name,
@@ -1386,6 +1391,9 @@ func (e *Engine) ActiveSessionKeys() []string {
 // It finds the platform that owns the session key, reconstructs a reply context,
 // and processes the message as if the user sent it.
 func (e *Engine) ExecuteCronJob(job *CronJob) error {
+	if _, bound := e.agent.(BoundAgent); bound {
+		return fmt.Errorf("bound agent does not accept scheduled input")
+	}
 	e.hooks.Emit(HookEvent{
 		Event:      HookEventCronTriggered,
 		SessionKey: job.SessionKey,
@@ -1595,6 +1603,9 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 // notification (unless muted), and either runs a shell command or injects a
 // synthetic message into the agent session.
 func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
+	if _, bound := e.agent.(BoundAgent); bound {
+		return fmt.Errorf("bound agent does not accept scheduled input")
+	}
 	e.hooks.Emit(HookEvent{
 		Event:      HookEventTimerTriggered,
 		SessionKey: job.SessionKey,
@@ -2175,6 +2186,9 @@ func (e *Engine) finishCronShell(p Platform, replyCtx any, cmd *exec.Cmd, mu *sy
 // ExecuteHeartbeat runs a heartbeat check by injecting a synthetic message
 // into the main session, similar to cron but designed for periodic awareness.
 func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error {
+	if _, bound := e.agent.(BoundAgent); bound {
+		return fmt.Errorf("bound agent does not accept scheduled input")
+	}
 	platformName := ""
 	if idx := strings.Index(sessionKey, ":"); idx > 0 {
 		platformName = sessionKey[:idx]
@@ -2238,6 +2252,26 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 }
 
 func (e *Engine) Start() error {
+	if agent, ok := e.agent.(BoundAgent); ok {
+		if len(e.platforms) != 1 {
+			return fmt.Errorf("bound agent requires one platform")
+		}
+		p, ok := e.platforms[0].(BoundPlatform)
+		if !ok {
+			return fmt.Errorf("platform does not support bound delivery")
+		}
+		ingress, err := agent.BindPlatform(e.ctx, p)
+		if err != nil {
+			return err
+		}
+		p.SetBoundIngress(ingress)
+		if err := e.platforms[0].Start(e.ReceiveMessage); err != nil {
+			return errors.Join(err, e.stopAgent())
+		}
+		agent.StartBound()
+		return nil
+	}
+
 	var startErrs []error
 	readyCount := 0
 	pendingCount := 0
@@ -2325,13 +2359,21 @@ func (e *Engine) Stop() error {
 	}
 	e.userRolesMu.Unlock()
 
-	if err := e.agent.Stop(); err != nil {
+	if err := e.stopAgent(); err != nil {
 		errs = append(errs, fmt.Errorf("stop agent %s: %w", e.agent.Name(), err))
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("engine stop errors: %v", errs)
 	}
 	return nil
+}
+
+func (e *Engine) stopAgent() error {
+	if _, bound := e.agent.(BoundAgent); !bound {
+		return e.agent.Stop()
+	}
+	e.boundStopOnce.Do(func() { e.boundStopErr = e.agent.Stop() })
+	return e.boundStopErr
 }
 
 // OnPlatformReady marks an async platform as ready and initializes platform-level
@@ -2739,6 +2781,10 @@ func (e *Engine) startMessageRecallMonitor(sessionKey string) context.CancelFunc
 }
 
 func (e *Engine) handleMessage(p Platform, msg *Message) {
+	if _, bound := e.agent.(BoundAgent); bound {
+		return
+	}
+
 	if msg.Recalled {
 		e.handleMessageRecall(p, msg)
 		return
@@ -11319,6 +11365,9 @@ func videoFormatHint(v FileAttachment) string {
 }
 
 func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments bool) (*interactiveState, Platform, any, error) {
+	if _, bound := e.agent.(BoundAgent); bound {
+		return nil, nil, nil, fmt.Errorf("bound agent requires a verified delivery")
+	}
 	e.interactiveMu.Lock()
 
 	var state *interactiveState
@@ -15642,6 +15691,9 @@ func (e *Engine) relayContextForSourceSessionKey(fromProject, sourceSessionKey s
 // dedicated relay session, sends the message to the agent, and blocks until
 // the complete response is collected (or the relay context times out).
 func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey, message string) (string, error) {
+	if !e.allowsGenericRelay() {
+		return "", fmt.Errorf("bound agent does not accept relays")
+	}
 	agent, sessions, relaySessionKey, err := e.relayContextForSourceSessionKey(fromProject, sourceSessionKey)
 	if err != nil {
 		return "", err

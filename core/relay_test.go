@@ -580,3 +580,55 @@ func TestHandleRelay_MultiWorkspaceRequiresWorkspaceBinding(t *testing.T) {
 		t.Fatalf("expected no global relay session, got %q", got)
 	}
 }
+
+func TestRelayBoundProjectBlockedBeforeGroupEcho(t *testing.T) {
+	p := &relayVisibilityPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	for _, boundName := range []string{"source", "target"} {
+		t.Run(boundName, func(t *testing.T) {
+			rm := NewRelayManager(t.TempDir())
+			for _, name := range []string{"source", "target"} {
+				var agent Agent = &cujAgent{}
+				if name == boundName {
+					agent = &cujBoundAgent{}
+				}
+				e := NewEngine(name, agent, []Platform{p}, "", LangEnglish)
+				t.Cleanup(func() { _ = e.Stop() })
+				rm.RegisterEngine(name, e)
+			}
+			rm.Bind("test", "chat", map[string]string{"source": "Source", "target": "Target"})
+			_, err := rm.Send(context.Background(), RelayRequest{
+				From: "source", To: "target", SessionKey: "test:chat:user", Message: "private",
+			})
+			if err == nil || len(p.getSent()) != 0 {
+				t.Fatal("relay was allowed to execute or echo through a bound project")
+			}
+		})
+	}
+}
+
+type failingBoundPlatform struct{ stubPlatformEngine }
+
+func (*failingBoundPlatform) Start(MessageHandler) error   { return errors.New("fixture start failure") }
+func (*failingBoundPlatform) SetBoundIngress(BoundIngress) {}
+func (*failingBoundPlatform) DeliverBound(context.Context, BoundOrigin, string) (string, error) {
+	return "", errors.New("fixture did not expect delivery")
+}
+
+type countedBoundAgent struct {
+	cujBoundAgent
+	stops int
+}
+
+func (a *countedBoundAgent) Stop() error { a.stops++; return nil }
+
+func TestBoundEngineStartFailureReleasesAgentOnce(t *testing.T) {
+	a := &countedBoundAgent{}
+	p := &failingBoundPlatform{}
+	e := NewEngine("bound", a, []Platform{p}, "", LangEnglish)
+	if err := e.Start(); err == nil || a.stops != 1 {
+		t.Fatalf("start = %v, stop calls = %d", err, a.stops)
+	}
+	if err := e.Stop(); err != nil || a.stops != 1 {
+		t.Fatalf("stop = %v, stop calls = %d", err, a.stops)
+	}
+}

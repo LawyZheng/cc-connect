@@ -1,0 +1,116 @@
+//go:build darwin
+
+package orcabot
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestRuntimeProofRejectsAmbiguousEvidence(t *testing.T) {
+	if _, err := os.Stat(electron); os.IsNotExist(err) {
+		t.Skip("packaged Orca runtime is unavailable for helper proof fixtures")
+	}
+	helperPath := filepath.Join(t.TempDir(), "helper.cjs")
+	if err := os.WriteFile(helperPath, []byte(helper), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const script = `
+const {run} = require(process.argv[1]);
+const a = require("node:assert/strict");
+const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+const op = {action:"final", Chat:"chat", id, admission:{kind:"chat", v:1, requestId:id,
+  orcaSessionId:"chat", delivery:"admitted_queued", chat:{sessionId:"chat", operationId:"op",
+  fingerprint:"payload", commandFingerprint:"command", epoch:"epoch", fence:3}}};
+const page = {sessionId:"chat", epoch:"epoch", direction:"tail", fence:4, hasOlder:false, hasNewer:false,
+  liveCursor:{epoch:"epoch", sequence:3}, removedItemIds:[],
+  submissions:[{clientMessageId:"dispatch", queuedMessageId:"op", payloadFingerprint:"payload",
+    dispatchState:"accepted", providerItemId:"provider", handoverRecorded:true, acceptedSequence:1,
+    handedOverAt:2, submittedAt:1, fence:4}],
+  items:[{itemId:"orca:dispatch", revision:1, observedAt:1, sequence:1, body:{kind:"message", role:"user", blocks:[{type:"text", text:"input"}]}},
+    {itemId:"turn", revision:1, observedAt:1, sequence:2, body:{kind:"turn", userItemId:"provider", turnId:"turn",
+    state:"completed", outcome:"success"}},
+    {itemId:"final", revision:1, observedAt:1, sequence:3, turnScope:{kind:"turn", turnItemId:"turn"}, body:{kind:"message", role:"assistant",
+     blocks:[{type:"text", text:"bound"}]}}]};
+const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
+  "bots.chats":{chats:[{id:"chat", home:true, closed:false}]},
+  "agent.wait":{requestId:id, orcaSessionId:"chat", status:"done", turn, outcome:"success"},
+  "agentSession.history":{ok:true, page:p}
+}[method]})});
+(async () => {
+  a.equal((await run(op, fake(page))).text, "bound");
+  a.equal((await run(op, fake(page, "shared"))).status, "held");
+  const rpcFailure = fake(page);
+  const rpc = rpcFailure.call;
+  rpcFailure.call = (method) => method === "agentSession.history" ? {ok:false} : rpc(method);
+  await a.rejects(run(op, rpcFailure));
+  const reset = fake(page);
+  reset.call = (method) => method === "agentSession.history" ?
+    {ok:true, result:{ok:false, reset:"epoch_changed"}} : rpc(method);
+  a.equal((await run(op, reset)).reason, "history_reset");
+  const large = structuredClone(page);
+  large.items[2].body.blocks[0].text = "a".repeat(3001);
+  a.equal((await run(op, fake(large))).reason, "output_limit");
+  const drift = structuredClone(page);
+  drift.epoch = drift.liveCursor.epoch = "new";
+  a.equal((await run(op, fake(drift))).reason, "history_reset");
+  drift.sessionId = "wrong";
+  await a.rejects(run(op, fake(drift)));
+  const twoRows = structuredClone(page);
+  twoRows.items.unshift({...twoRows.items[0], itemId:"orca:op", sequence:0});
+  twoRows.submissions.unshift({clientMessageId:"op", payloadFingerprint:"payload",
+    dispatchState:"pending", handoverRecorded:true});
+  a.equal((await run(op, fake(twoRows))).status, "proved");
+  const olderConflict = fake(page);
+  let conflict = false;
+  const tail = {...page, items:page.items.map(i => ({...i, sequence:i.sequence+20})),
+    liveCursor:{epoch:"epoch", sequence:23}, hasOlder:true, window:{nextCursor:{epoch:"epoch", sequence:21}}};
+  olderConflict.call = (method, params) => method !== "agentSession.history" ? rpc(method) :
+    {ok:true, result:{ok:true, page:params.direction === "tail" ? tail : {...tail, direction:"before",
+      hasOlder:false, hasNewer:true, items:[{...page.items[0], itemId:"orca:other"}],
+      submissions:conflict ? [{...page.submissions[0], clientMessageId:"other", queuedMessageId:"other"}] : []}}};
+  a.equal((await run(op, olderConflict)).status, "proved");
+  conflict = true;
+  a.equal((await run(op, olderConflict)).status, "held");
+  const budget = fake(page);
+  budget.call = (method, params) => {
+    if (method !== "agentSession.history") return rpc(method);
+    const seq = params.cursor ? params.cursor.sequence - 1 : 100;
+    return {ok:true, result:{ok:true, page:{...page, direction:params.direction,
+      items:[{...page.items[0], itemId:"older-"+seq, sequence:seq}], submissions:[],
+      hasOlder:true, hasNewer:!!params.cursor, liveCursor:{epoch:"epoch", sequence:100},
+      window:{nextCursor:{epoch:"epoch", sequence:seq}}}}};
+  };
+  for (const mutate of [p => p.liveCursor.sequence++, p => p.fence++]) {
+    const changing = fake(page);
+    changing.call = async (method, params) => {
+      const r = await budget.call(method, params);
+      if (method === "agentSession.history" && params.direction === "before") mutate(r.result.page);
+      return r;
+    };
+    await a.rejects(run(op, changing), /history snapshot changed/);
+  }
+  a.equal((await run(op, budget)).reason, "history_budget");
+  for (const mutate of [
+    p => p.fence++,
+    p => p.submissions[0].payloadFingerprint = "other",
+    p => p.submissions[0].queuedMessageId = "different",
+    p => p.submissions[0].handoverRecorded = false,
+    p => p.items[2].turnScope.turnItemId = "different",
+    p => p.items[2].body.blocks[0].truncated = true,
+    p => p.items.push(p.items[2]),
+    p => p.hasOlder = true
+  ]) {
+    const changed = structuredClone(page);
+    mutate(changed);
+    a.equal((await run(op, fake(changed))).status, "held");
+  }
+})().catch(err => { console.error(err); process.exitCode = 1; });`
+	cmd := exec.Command(electron, "-e", script, helperPath)
+	cmd.Env = []string{"ELECTRON_RUN_AS_NODE=1"}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bundled executable proof fixtures: %v\n%s", err, output)
+	}
+}

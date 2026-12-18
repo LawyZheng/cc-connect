@@ -201,6 +201,14 @@ type RelayResponse struct {
 	Response string `json:"response"`
 }
 
+func (e *Engine) allowsGenericRelay() bool {
+	if e == nil {
+		return true
+	}
+	_, bound := e.agent.(BoundAgent)
+	return !bound
+}
+
 // Send delivers a message from one bot to another and returns the response.
 func (rm *RelayManager) Send(ctx context.Context, req RelayRequest) (*RelayResponse, error) {
 	platform, chatID, err := parseSessionKeyParts(req.SessionKey)
@@ -214,6 +222,10 @@ func (rm *RelayManager) Send(ctx context.Context, req RelayRequest) (*RelayRespo
 	sourceEngine := rm.engines[req.From]
 	visibility := rm.visibility
 	rm.mu.RUnlock()
+
+	if !sourceEngine.allowsGenericRelay() || !targetEngine.allowsGenericRelay() {
+		return nil, fmt.Errorf("relay: bound projects do not accept generic relays")
+	}
 
 	if binding == nil {
 		return nil, fmt.Errorf("relay: no binding for this chat. Use /bind <project> first")

@@ -50,6 +50,7 @@ type Platform struct {
 	client           *slack.Client
 	socket           *socketmode.Client
 	handler          core.MessageHandler
+	boundIngress     core.BoundIngress
 	cancel           context.CancelFunc
 	channelNameCache map[string]string
 	channelCacheMu   sync.RWMutex
@@ -144,6 +145,7 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 
 	p.client = slack.New(p.botToken,
 		slack.OptionAppLevelToken(p.appToken),
+		apiEndpointOption(),
 	)
 	p.socket = socketmode.New(p.client)
 
@@ -172,6 +174,11 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 }
 
 func (p *Platform) handleEvent(evt socketmode.Event) {
+	if p.boundIngress != nil {
+		p.handleBoundEvent(evt)
+		return
+	}
+
 	slog.Debug("slack: raw event received", "type", evt.Type)
 	switch evt.Type {
 	case socketmode.EventTypeEventsAPI:
@@ -467,14 +474,7 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
-	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
-	}
-	if rc.timestamp != "" {
-		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
-	}
-
-	_, _, err := p.client.PostMessageContext(ctx, rc.channel, opts...)
+	_, _, err := p.postText(ctx, rc, content, false)
 	if err != nil {
 		return fmt.Errorf("slack: send: %w", err)
 	}
@@ -490,13 +490,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
-	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
-	}
-	if rc.timestamp != "" {
-		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
-	}
-	_, _, err := p.client.PostMessageContext(ctx, rc.channel, opts...)
+	_, _, err := p.postText(ctx, rc, content, false)
 	if err != nil {
 		return fmt.Errorf("slack: send: %w", err)
 	}
@@ -604,6 +598,9 @@ func (p *Platform) downloadSlackFile(url string) ([]byte, error) {
 }
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
+	if p.boundIngress != nil {
+		return nil, fmt.Errorf("slack: bound delivery requires its original route")
+	}
 	// slack:{channel}:{user}  |  slack:{channel}:t:{threadTS}  |  slack:{channel}
 	parts := strings.SplitN(sessionKey, ":", 3)
 	if len(parts) < 2 || parts[0] != "slack" {
