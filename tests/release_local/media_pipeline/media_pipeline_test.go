@@ -422,7 +422,39 @@ func TestSendToSessionWithAttachmentsRequiresSessionWhenMultipleSessionsHaveAtta
 	engine.ReceiveMessage(platform, first)
 	engine.ReceiveMessage(platform, second)
 	agent.session.waitRecords(t, 2)
-	platform.waitTextContaining(t, "media ok")
+	// Before the ambiguous send, both turns produce text only.
+	deadline := time.After(2 * time.Second)
+	for {
+		texts, images, files, contexts := platform.snapshot()
+		if len(images) != 0 || len(files) != 0 || len(texts) != len(contexts) {
+			t.Fatalf("unexpected non-text delivery before ambiguity check")
+		}
+		var firstFinals, secondFinals int
+		for i, text := range texts {
+			if text != "media ok" {
+				continue
+			}
+			switch contexts[i] {
+			case first.ReplyCtx:
+				firstFinals++
+			case second.ReplyCtx:
+				secondFinals++
+			default:
+				t.Fatalf("unexpected final reply context: %v", contexts[i])
+			}
+		}
+		if firstFinals > 1 || secondFinals > 1 {
+			t.Fatalf("duplicate final replies: first=%d second=%d", firstFinals, secondFinals)
+		}
+		if firstFinals == 1 && secondFinals == 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("missing final replies: first=%d second=%d", firstFinals, secondFinals)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 
 	err := engine.SendToSessionWithAttachments(
 		"",
