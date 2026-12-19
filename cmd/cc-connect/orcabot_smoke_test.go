@@ -25,6 +25,11 @@ import (
 type fixtureJSON = map[string]any
 
 func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { runOrcaBotSocketSmoke(t, true) })
+	t.Run("legacy", func(t *testing.T) { runOrcaBotSocketSmoke(t, false) })
+}
+
+func runOrcaBotSocketSmoke(t *testing.T, normal bool) {
 	binary := os.Getenv("CC_ORCABOT_SMOKE_BINARY")
 	if !filepath.IsAbs(binary) {
 		t.Fatal("set CC_ORCABOT_SMOKE_BINARY to the absolute path of a slack_smoke build")
@@ -132,7 +137,7 @@ func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
 							"submissions": []fixtureJSON{}, "removedItemIds": []string{},
 						}}
 					case len(admitted) >= 7:
-						result = syntheticJournal(admitted[6:], params)
+						result = syntheticJournal(admitted[6:], params, normal)
 						if len(admitted) == 7 && params["direction"] == "before" && !driftInjected {
 							page := result.(fixtureJSON)["page"].(fixtureJSON)
 							cursor := page["liveCursor"].(fixtureJSON)
@@ -141,7 +146,7 @@ func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
 							driftInjected = true
 						}
 					default:
-						result = syntheticJournal(admitted, params)
+						result = syntheticJournal(admitted, params, normal)
 					}
 					if len(admitted) >= 7 {
 						page := result.(fixtureJSON)["page"].(fixtureJSON)
@@ -190,16 +195,33 @@ func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
 		}
 	})
 	serve.HandleFunc("/chat.postMessage", func(w http.ResponseWriter, r *http.Request) {
-		if r.FormValue("channel") != "DTEST" || (r.FormValue("text") != "verified final" && r.FormValue("text") != "later report") {
+		if r.FormValue("channel") != "DTEST" {
 			fixtureErrors <- "post text or destination differs"
 		}
-		posted <- r.FormValue("thread_ts")
+		switch r.FormValue("text") {
+		case "verified final", "later report":
+			posted <- r.FormValue("thread_ts")
+		default:
+			if normal && strings.HasPrefix(r.FormValue("text"), "normal result ") {
+				posted <- r.FormValue("thread_ts") + "|" + r.FormValue("text")
+			} else if !normal || strings.Contains(r.FormValue("text"), "must never be posted") {
+				fixtureErrors <- "post text or destination differs"
+			}
+		}
 		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": "DTEST", "ts": "1700000010.000001"})
 	})
 	slack := httptest.NewServer(serve)
 	defer slack.Close()
 
 	config := filepath.Join(profile, "test.toml")
+	legacy := `slack_app = "ATEST"
+slack_team = "TTEST"
+slack_dm = "DTEST"
+slack_owner = "UTEST"
+owner_reports = true`
+	if normal {
+		legacy = ""
+	}
 	write(config, []byte(fmt.Sprintf(`data_dir = %q
 [[projects]]
 name = "fixture"
@@ -209,18 +231,14 @@ type = "orcabot"
 bot_id = "bot"
 chat_id = "chat"
 orca_profile = %q
-slack_app = "ATEST"
-slack_team = "TTEST"
-slack_dm = "DTEST"
-slack_owner = "UTEST"
-owner_reports = true
+%s
 [[projects.platforms]]
 type = "slack"
 [projects.platforms.options]
 bot_token = "xoxb-fixture"
 app_token = "xapp-fixture"
 allow_from = "UTEST"
-`, filepath.Join(profile, "cc"), profile)))
+`, filepath.Join(profile, "cc"), profile, legacy)))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 	defer cancel()
@@ -247,6 +265,28 @@ allow_from = "UTEST"
 	}
 	first := start()
 	socket := smokeReceive(t, ctx, connections)
+	if normal {
+		// Normal Slack intake has an age gate and derives reply context from
+		// each event. The normal agent has no Slack settings or report grants.
+		now := time.Now().Unix()
+		for i, root := range []string{fmt.Sprintf("%d.000001", now), fmt.Sprintf("%d.000002", now), ""} {
+			send(socket, fmt.Sprintf("Normal%d", i), fmt.Sprintf("%d.%06d", now, i+3), root)
+			_ = smokeReceive(t, ctx, mutations)
+			if handle := smokeReceive(t, ctx, handles); handle != "" {
+				t.Fatal("normal agent issued a legacy report grant")
+			}
+			want := fmt.Sprintf("%s|normal result %d", root, i)
+			if reply := smokeReceive(t, ctx, posted); reply != want {
+				t.Fatalf("got reply %q, want %q", reply, want)
+			}
+		}
+		select {
+		case err := <-fixtureErrors:
+			t.Fatal(err)
+		default:
+		}
+		return
+	}
 	send(socket, "First", "1700000002.000001", "1700000001.000001")
 	if smokeReceive(t, ctx, mutations) == "" {
 		t.Fatal("missing initial request ID")
@@ -352,7 +392,7 @@ func smokeReceive[T any](t *testing.T, ctx context.Context, values <-chan T) T {
 	}
 }
 
-func syntheticJournal(admitted []string, params fixtureJSON) fixtureJSON {
+func syntheticJournal(admitted []string, params fixtureJSON, normal bool) fixtureJSON {
 	item := func(id string, seq int, scope string, body fixtureJSON) fixtureJSON {
 		return fixtureJSON{"itemId": id, "sequence": seq, "revision": 1, "observedAt": 1, "turnScope": fixtureJSON{"kind": "turn", "turnItemId": scope}, "body": body}
 	}
@@ -363,10 +403,12 @@ func syntheticJournal(admitted []string, params fixtureJSON) fixtureJSON {
 	seq := 0
 	for index, id := range admitted {
 		final := message("verified final")
-		if index == 2 {
+		if normal {
+			final = message(fmt.Sprintf("normal result %d", index))
+		} else if index == 2 {
 			final = message(strings.Repeat("a", 3001))
 		}
-		if index == 3 {
+		if !normal && index == 3 {
 			final["blocks"] = []fixtureJSON{{"type": "image"}}
 		}
 		items = append(items,

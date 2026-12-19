@@ -2160,18 +2160,15 @@ app_secret = "your-feishu-app-secret"
 
 # Optional macOS Orca Bot backend. See docs/orcabot.md for setup and limitations.
 # [[projects]]
-# name = "orca-private"
+# name = "orca-agent"
 # [projects.agent]
 # type = "orcabot"
 # [projects.agent.options]
 # orca_profile = "/absolute/path/to/Orca/profile"
 # bot_id = "existing-orca-bot-id"
 # chat_id = "existing-owner-home-session-id"
-# slack_app = "A..."
-# slack_team = "T..."
-# slack_dm = "D..."
-# slack_owner = "U..."
-# owner_reports = false
+# Configure a platform separately, as for other Agent backends.
+# See docs/orcabot.md for legacy owner-DM options and shared Slack limitations.
 # [[projects.platforms]]
 # type = "slack"
 # [projects.platforms.options]

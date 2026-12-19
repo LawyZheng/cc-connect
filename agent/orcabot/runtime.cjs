@@ -82,7 +82,7 @@ async function history(call, c, deadline) {
   throw new ProofRejection("history_budget");
 }
 
-async function prove(call, receipt, deadline) {
+async function ownedTurn(call, receipt, deadline) {
   const c = receipt.chat;
   const p = await history(call, c, deadline);
   const candidates = p.submissions.filter(s => s.clientMessageId === c.operationId || s.queuedMessageId === c.operationId);
@@ -102,8 +102,14 @@ async function prove(call, receipt, deadline) {
   const turns = p.items.filter(i => i.body?.kind === "turn" && openers.has(i.body.userItemId));
   requireProof(turns.length === 1);
   const t = turns[0];
-  requireProof(!s.answeredInTurn && t.body.userItemId === s.providerItemId && t.body.state === "completed" && t.body.outcome === "success" && present(t.body.turnId));
-  const scoped = p.items.filter(i => i.turnScope?.turnItemId === t.itemId);
+  requireProof(!s.answeredInTurn && t.body.userItemId === s.providerItemId && present(t.body.turnId));
+  return { items: p.items, s, t };
+}
+
+async function prove(call, receipt, deadline) {
+  const { items, s, t } = await ownedTurn(call, receipt, deadline);
+  requireProof(t.body.state === "completed" && t.body.outcome === "success");
+  const scoped = items.filter(i => i.turnScope?.turnItemId === t.itemId);
   const messages = scoped.filter(i => i.body?.kind === "message" && i.body.role === "assistant");
   requireProof(messages.length === 1 && messages[0].body.blocks?.length > 0 &&
     messages[0].body.blocks.every(b => b.type === "text" && present(b.text) && !b.truncated && !b.preview));
@@ -149,8 +155,28 @@ async function run(op, client) {
     requireProof(result?.status === "accepted");
     return { status: "accepted", admission: admission(result?.receipt, op) };
   }
-  requireProof(op.action === "final");
   const receipt = admission(op.admission, op);
+  if (op.action === "cancel") {
+    try {
+      const { s, t, items } = await ownedTurn(call, receipt, deadline);
+      requireProof(t.body.state === "running" &&
+        items.filter(i => i.body?.kind === "turn" && i.body.state === "running").length === 1);
+      const turnId = t.body.turnId;
+      const { createHash, randomUUID } = require("node:crypto");
+      const payloadFingerprint = createHash("sha256").update(JSON.stringify({
+        fields: { turnId }, method: "agentSession.cancel", sessionId: op.Chat
+      })).digest("hex");
+      const result = await call("agentSession.cancel", { turnId, envelope: { sessionId: op.Chat,
+        clientOperationId: Date.now() + "-" + randomUUID().replaceAll("-", ""),
+        expectedRuntimeFence: s.fence, payloadFingerprint } });
+      return { status: result?.ok && result.value?.cancelled === true &&
+        result.value?.turnId === turnId ? "cancelled" : "not_cancelled" };
+    } catch (error) {
+      if (error instanceof ProofRejection) return { status: "not_cancelled" };
+      throw error;
+    }
+  }
+  requireProof(op.action === "final");
   const wait = await call("agent.wait", { requestId: op.id, timeoutMs: 1000 });
   requireProof(wait?.requestId === op.id);
   if (wait.status === "unproven") {

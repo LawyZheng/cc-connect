@@ -42,6 +42,24 @@ const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
 (async () => {
   a.equal((await run(op, fake(page))).text, "bound");
   a.equal((await run(op, fake(page, "shared"))).status, "held");
+  const running = structuredClone(page);
+  running.items[1].body.state = "running";
+  let interrupts = 0;
+  const canceller = fake(running);
+  const historyRPC = canceller.call;
+  canceller.call = async (method, params) => {
+    if (method !== "agentSession.cancel") return historyRPC(method);
+    interrupts++;
+    a.equal(params.turnId, "turn");
+    a.equal(params.envelope.sessionId, "chat");
+    a.equal(params.envelope.expectedRuntimeFence, 4);
+    a.match(params.envelope.payloadFingerprint, /^[a-f0-9]{64}$/);
+    return {ok:true, result:{ok:true, value:{cancelled:true, turnId:"turn"}}};
+  };
+  a.equal((await run({...op, action:"cancel"}, canceller)).status, "cancelled");
+  running.items[1].body.userItemId = "unrelated";
+  a.equal((await run({...op, action:"cancel"}, canceller)).status, "not_cancelled");
+  a.equal(interrupts, 1);
   const rpcFailure = fake(page);
   const rpc = rpcFailure.call;
   rpcFailure.call = (method) => method === "agentSession.history" ? {ok:false} : rpc(method);

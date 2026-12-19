@@ -10007,12 +10007,22 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 	// latest forked session, so resuming after /stop is safe and no longer
 	// triggers the recycling loop from issue #830.
 	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
-	if !e.stopInteractiveSession(iKey, p, msg.ReplyCtx) {
+	stopped, err := e.stopInteractiveSession(iKey)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExternalCancellationUnconfirmed))
+		return
+	}
+	if !stopped {
 		// Fallback: try suffix scan in case interactiveKeyForSessionKey
 		// resolved a different key than the one used to store the state
 		// (e.g. workspace binding lookup inconsistency).
 		if found := e.findInteractiveKeyForSession(msg.SessionKey); found != "" && found != iKey {
-			if e.stopInteractiveSession(found, p, msg.ReplyCtx) {
+			stopped, err := e.stopInteractiveSession(found)
+			if err != nil {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExternalCancellationUnconfirmed))
+				return
+			}
+			if stopped {
 				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
 				return
 			}
@@ -10036,7 +10046,7 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 	slog.Info("cmdCancel: stopping execution and creating new session", "session_key", msg.SessionKey)
 
 	// Stop the current execution (like /stop)
-	stopped := e.stopInteractiveSession(interactiveKey, p, msg.ReplyCtx)
+	stopped, cancelErr := e.stopInteractiveSession(interactiveKey)
 	if !stopped {
 		// No execution in progress, but still create a new session
 		slog.Debug("cmdCancel: no execution to stop, proceeding with new session", "session_key", msg.SessionKey)
@@ -10051,23 +10061,28 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 	// Create a new session (like /new)
 	sessions.NewSession(msg.SessionKey, "")
 
+	if cancelErr != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExternalCancellationUnconfirmed))
+		return
+	}
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionCancelled))
 }
 
-func (e *Engine) stopInteractiveSession(sessionKey string, quietPlatform Platform, quietReplyCtx any) bool {
+func (e *Engine) stopInteractiveSession(sessionKey string) (bool, error) {
 	return e.stopInteractiveSessionWithOptions(sessionKey, true)
 }
 
 func (e *Engine) stopInteractiveSessionSilently(sessionKey string) bool {
-	return e.stopInteractiveSessionWithOptions(sessionKey, false)
+	stopped, _ := e.stopInteractiveSessionWithOptions(sessionKey, false)
+	return stopped
 }
 
-func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueued bool) bool {
+func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueued bool) (bool, error) {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
 	if !ok || state == nil {
 		e.interactiveMu.Unlock()
-		return false
+		return false, nil
 	}
 
 	// Stop unsolicited reader before touching state to avoid races.
@@ -10082,6 +10097,7 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 	// If the agent session supports graceful turn cancellation (e.g. ACP),
 	// send a cancel notification and keep the session alive for the next
 	// user message, rather than killing the process and destroying state.
+	var stopErr error
 	if canceller, ok := agentSession.(AgentSessionCanceller); ok && agentSession != nil {
 		// Keep the state in the map so the next message reuses this session.
 		// Don't markStopped — the session is still usable.
@@ -10109,6 +10125,14 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		if cancelErr != nil {
 			slog.Warn("agent session CancelTurn failed, falling back to Close",
 				"session_key", sessionKey, "error", cancelErr)
+			if errors.Is(cancelErr, ErrCancellationUnconfirmed) {
+				stopErr = ErrCancellationUnconfirmed
+			}
+			e.interactiveMu.Lock()
+			if e.interactiveStates[sessionKey] != state {
+				e.interactiveMu.Unlock()
+				return true, stopErr
+			}
 			// Fall through to normal cleanup below.
 			goto normalCleanup
 		}
@@ -10121,7 +10145,7 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 			SessionKey: sessionKey,
 		})
 
-		return true
+		return true, nil
 	}
 
 normalCleanup:
@@ -10146,7 +10170,7 @@ normalCleanup:
 		SessionKey: sessionKey,
 	})
 
-	return true
+	return true, stopErr
 }
 
 func (e *Engine) cmdCompress(p Platform, msg *Message) {
@@ -12260,7 +12284,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		}
 
 	case "/stop":
-		e.stopInteractiveSession(interactiveKey, nil, nil)
+		_, _ = e.stopInteractiveSession(interactiveKey)
 
 	case "/heartbeat":
 		if e.heartbeatScheduler == nil {

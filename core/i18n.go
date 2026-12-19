@@ -158,6 +158,8 @@ func (i *I18n) SetLang(lang Language) {
 // Message keys
 type MsgKey string
 
+const MsgExternalCancellationUnconfirmed MsgKey = "external_cancellation_unconfirmed"
+
 const (
 	MsgStarting                  MsgKey = "starting"
 	MsgThinking                  MsgKey = "thinking"
@@ -715,6 +717,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⏹ 執行已停止。",
 		LangJapanese:           "⏹ 実行を停止しました。",
 		LangSpanish:            "⏹ Ejecución detenida.",
+	},
+	MsgExternalCancellationUnconfirmed: {
+		LangEnglish:            "The local session was closed. The agent's execution status is unconfirmed.",
+		LangChinese:            "本地会话已关闭，尚未确认智能体是否停止执行。",
+		LangTraditionalChinese: "本機工作階段已關閉，尚未確認代理程式是否停止執行。",
+		LangJapanese:           "ローカルセッションを閉じました。エージェントの実行停止は未確認です。",
+		LangSpanish:            "Se cerró la sesión local. No se pudo confirmar si el agente se detuvo.",
 	},
 	MsgSessionCancelled: {
 		LangEnglish:            "Session cancelled. Ready for new instructions.",
