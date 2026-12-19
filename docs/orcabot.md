@@ -1,8 +1,18 @@
 # Orca Bot on macOS
 
+## Standard Agent mode
+
+Configure `agent.type = "orcabot"` with `orca_profile`, `bot_id` and `chat_id`. Configure the platform separately. The standard Engine session attaches to the configured independent Bot's own Home and retains the caller's reply route. Multiple local sessions can attach to that Home, with independent result streams and serialized Orca requests. Creating or clearing a CC-Connect session does not reset the Bot's Home.
+
+This mode supports bounded plain text and proved final replies. Media and a strict shared Slack channel policy are not yet available in this mode. For Slack use a private app with event subscriptions and access restricted to the deployment's audience. Ordinary transport acknowledgement and dedupe are managed by the platform and Engine. Within a running CC-Connect process an uncertain Orca send reconciles only the same request ID; a next request waits for unresolved work before sending. The normal adapter does not recover its own in-memory request after a process restart. Do not resend a prompt blindly after losing local state.
+
+The Bot owns its tools and memory. Configure only resources safe for all enabled audiences. Orca handles permission prompts. Local session closure leaves the Orca service running. An interrupt asks Orca to cancel only when the adapter can prove which running turn belongs to the requesting session.
+
+## Legacy owner-DM mode
+
 The optional `orcabot` agent uses CC-Connect's existing Slack Socket Mode connection and an existing Orca Bot owner Home chat. One project uses one Slack platform and one configured Bot chat. An owner top-level DM gets a top-level response. Replies to incoming DM thread messages go to their original threads, while the configured chat provides continuity across threads.
 
-Use the commented example in `config.example.toml`. Supply Slack credentials through the configured service environment. Supply the exact Slack team, app, owner and DM IDs. Point `orca_profile` at the running local Orca profile available to the service user. Use an existing owner Home chat whose current Orca session ID matches `chat_id`. The configured Bot's roster must confirm the chat before use. Clearing or replacing the chat can invalidate the binding.
+Existing configurations with `slack_app`, `slack_team`, `slack_owner` and `slack_dm` select legacy owner-DM mode. Supply all four exact IDs and keep Slack credentials in the service environment. Point `orca_profile` at the running local Orca profile available to the service user. In either mode use an existing Bot Home chat whose current Orca session ID matches `chat_id`. The configured Bot's roster must confirm the chat before use. Clearing or replacing the chat can invalidate the binding.
 
 Install Orca at `/Applications/Orca.app` and keep its runtime reachable by the same macOS login user. CC-Connect runs its embedded helper using Orca's packaged Electron executable in Node mode, one bounded process per operation. Orca's installed client handles authentication. Helper failures stop or hold work for reconciliation. An Orca update can change the internal client, roster or journal schema. Repeat isolated compatibility verification before activation. Build with `no_orcabot` to exclude the agent from a macOS binary.
 

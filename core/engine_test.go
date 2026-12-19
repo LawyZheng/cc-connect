@@ -7676,6 +7676,26 @@ func TestInteractiveWriteBack_NamingBindsOnlyOnFirstAssignment(t *testing.T) {
 	}
 }
 
+type unconfirmedCancelSession struct{ *controllableAgentSession }
+
+func (*unconfirmedCancelSession) CancelTurn() error { return ErrCancellationUnconfirmed }
+
+func TestCmdStopSurfacesUnconfirmedExternalCancellation(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	key := "test:user1"
+	e.interactiveStates[key] = &interactiveState{
+		agentSession: &unconfirmedCancelSession{newControllableSession("external")},
+		platform:     p, replyCtx: "ctx",
+	}
+	e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx"})
+	got := p.getSent()
+	if len(got) != 1 || got[0] != e.i18n.T(MsgExternalCancellationUnconfirmed) {
+		t.Fatalf("unexpected /stop response: %q", got)
+	}
+}
+
 // TestCmdStop_PreservesAgentSessionID verifies /stop tears down the live
 // process but keeps the stored AgentSessionID so the next message can --resume.
 func TestCmdStop_PreservesAgentSessionID(t *testing.T) {

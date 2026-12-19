@@ -73,9 +73,10 @@ func New(opts map[string]any) (core.Agent, error) {
 		rows: make(map[string]record),
 	}
 	a.reports, _ = opts["owner_reports"].(bool)
-	if project == "" || dataDir == "" || a.App == "" || a.Team == "" || a.Owner == "" ||
-		!strings.HasPrefix(a.Channel, "D") || a.Bot == "" || a.Chat == "" || !filepath.IsAbs(a.profile) {
-		return nil, errors.New("orcabot: project, data directory, owner DM binding, Bot/chat IDs and an absolute local profile are required")
+	legacy := a.App != "" || a.Team != "" || a.Owner != "" || a.Channel != "" || a.reports
+	if a.Bot == "" || a.Chat == "" || !filepath.IsAbs(a.profile) ||
+		(legacy && (project == "" || dataDir == "" || a.App == "" || a.Team == "" || a.Owner == "" || !strings.HasPrefix(a.Channel, "D"))) {
+		return nil, errors.New("orcabot: Bot/chat IDs and an absolute local profile are required; legacy mode also requires the full owner DM binding")
 	}
 	canonical, err := filepath.EvalSymlinks(a.profile)
 	if err != nil {
@@ -88,6 +89,9 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	a.dir = filepath.Join(dataDir, fmt.Sprintf("orcabot-%x", sha256.Sum256([]byte(project))))
 	a.call = a.runHelper
+	if !legacy {
+		return newSessionAgent(a), nil
+	}
 	return a, nil
 }
 

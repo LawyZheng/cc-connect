@@ -585,6 +585,10 @@ type AgentSessionCanceller interface {
 	CancelTurn() error
 }
 
+// ErrCancellationUnconfirmed means closing the local session cannot guarantee
+// the external execution stopped.
+var ErrCancellationUnconfirmed = errors.New("external cancellation was not confirmed")
+
 // CommandProvider is an optional interface for agents that expose custom slash
 // commands via local files (e.g. .claude/commands/*.md). The engine scans the
 // returned directories for *.md files and registers them as slash commands.

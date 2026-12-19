@@ -97,6 +97,8 @@ func validResult(action string, r helperResult) bool {
 	switch action {
 	case "probe":
 		return r.Status == "ready"
+	case "cancel":
+		return r.Status == "cancelled" || r.Status == "not_cancelled"
 	case "send":
 		return (r.Status == "accepted" && len(r.Admission) > 0) ||
 			(r.Status == "held" && r.Reason == "send_refused")

@@ -1,0 +1,226 @@
+//go:build darwin
+
+package orcabot
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/chenhg5/cc-connect/core"
+	"github.com/google/uuid"
+)
+
+// sessionAgent uses the Engine's standard transport and reply routing. The
+// legacy bound agent remains a separate concrete type selected by old configs.
+type sessionAgent struct {
+	backend *Agent
+	ctx     context.Context
+	stop    context.CancelFunc
+	next    chan struct{}
+	mu      sync.Mutex
+	claimed bool
+	pending *sessionTurn // survives an interrupted local lease until reconciled
+}
+
+type sessionTurn struct {
+	owner   *sessionLease
+	request operation
+}
+
+type sessionLease struct {
+	agent           *sessionAgent
+	ctx             context.Context
+	closeContext    context.CancelFunc
+	unlink          func() bool
+	events          chan core.Event
+	mu              sync.Mutex
+	closed, sending bool
+}
+
+func newSessionAgent(backend *Agent) *sessionAgent {
+	ctx, stop := context.WithCancel(context.Background())
+	return &sessionAgent{backend: backend, ctx: ctx, stop: stop, next: make(chan struct{}, 1)}
+}
+
+func (a *sessionAgent) Name() string { return a.backend.Name() }
+
+func (a *sessionAgent) StartSession(ctx context.Context, id string) (core.AgentSession, error) {
+	if id != "" && id != a.backend.Chat {
+		return nil, errors.New("orcabot: session is not the configured Bot Home")
+	}
+	if _, err := a.backend.call(ctx, operation{Action: "probe"}); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ctx.Err() != nil || ctx.Err() != nil {
+		return nil, context.Canceled
+	}
+	if !a.claimed {
+		if _, busy := boundChats.LoadOrStore(a.backend.Chat, a); busy {
+			return nil, errors.New("orcabot: chat is already used by another agent")
+		}
+		a.claimed = true
+	}
+	leaseCtx, closeContext := context.WithCancel(ctx)
+	s := &sessionLease{agent: a, ctx: leaseCtx, closeContext: closeContext, events: make(chan core.Event, 1)}
+	s.mu.Lock()
+	s.unlink = context.AfterFunc(a.ctx, func() { _ = s.Close() })
+	s.mu.Unlock()
+	return s, nil
+}
+
+func (a *sessionAgent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	if a.ctx.Err() != nil {
+		return nil, context.Canceled
+	}
+	if _, err := a.backend.call(ctx, operation{Action: "probe"}); err != nil {
+		return nil, err
+	}
+	return []core.AgentSessionInfo{{ID: a.backend.Chat}}, nil
+}
+
+func (a *sessionAgent) Stop() error {
+	a.stop()
+	a.next <- struct{}{} // Wait for the one active helper sequence to exit.
+	defer func() { <-a.next }()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.claimed {
+		boundChats.CompareAndDelete(a.backend.Chat, a)
+		a.claimed = false
+	}
+	return nil
+}
+
+func (s *sessionLease) CurrentSessionID() string  { return s.agent.backend.Chat }
+func (s *sessionLease) Alive() bool               { return s.ctx.Err() == nil && s.agent.ctx.Err() == nil }
+func (s *sessionLease) Events() <-chan core.Event { return s.events }
+
+func (*sessionLease) RespondPermission(string, core.PermissionResult) error {
+	return errors.New("orcabot: permission responses are handled by Orca")
+}
+
+func (s *sessionLease) CancelTurn() error {
+	a := s.agent
+	a.mu.Lock()
+	turn := a.pending
+	if turn == nil || turn.owner != s || turn.request.Action != "final" {
+		a.mu.Unlock()
+		return core.ErrCancellationUnconfirmed
+	}
+	op := turn.request
+	a.mu.Unlock()
+	op.Action = "cancel"
+	result, err := a.backend.call(s.ctx, op)
+	if err != nil || result.Status != "cancelled" {
+		return core.ErrCancellationUnconfirmed
+	}
+	return nil
+}
+
+func (s *sessionLease) Close() error {
+	s.closeContext()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		close(s.events)
+	}
+	if s.unlink != nil {
+		s.unlink()
+	}
+	return nil
+}
+
+func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	if strings.TrimSpace(prompt) == "" || len(prompt) > maxText || len(images)+len(files) != 0 {
+		return errors.New("orcabot: this backend currently accepts only bounded plain text")
+	}
+	s.mu.Lock()
+	if s.closed || s.sending || !s.Alive() {
+		s.mu.Unlock()
+		return errors.New("orcabot: session closed or already sending")
+	}
+	s.sending = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.sending = false
+		s.mu.Unlock()
+	}()
+	a := s.agent
+	select {
+	case a.next <- struct{}{}:
+		defer func() { <-a.next }()
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+	if !s.Alive() {
+		return context.Canceled
+	}
+	turnCtx, stop := context.WithTimeout(s.ctx, 3*time.Minute)
+	defer stop()
+	a.mu.Lock()
+	pending := a.pending
+	a.mu.Unlock()
+	if pending != nil {
+		// A closed/timed-out lease may have submitted work. Reconcile it
+		// before another send, without forwarding its final to a new caller.
+		if _, settled := a.settle(turnCtx, pending); !settled {
+			return errors.New("orcabot: previous request remains unconfirmed")
+		}
+	}
+	turn := &sessionTurn{owner: s, request: operation{Action: "send", ID: uuid.NewString(), Text: prompt}}
+	a.mu.Lock()
+	a.pending = turn
+	a.mu.Unlock()
+	final, settled := a.settle(turnCtx, turn)
+	if !settled || final.Status != "proved" {
+		return errors.New("orcabot: no verified final for this request")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.Alive() || s.closed {
+		return context.Canceled
+	}
+	select {
+	case s.events <- core.Event{Type: core.EventResult, Done: true, Content: final.Text, SessionID: s.CurrentSessionID()}:
+		return nil
+	default:
+		return errors.New("orcabot: previous result was not consumed")
+	}
+}
+
+func (a *sessionAgent) settle(ctx context.Context, turn *sessionTurn) (helperResult, bool) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		a.mu.Lock()
+		op := turn.request
+		a.mu.Unlock()
+		r, err := a.backend.call(ctx, op)
+		a.mu.Lock()
+		switch {
+		case err == nil && (r.Status == "proved" || r.Status == "held"):
+			a.pending = nil
+			a.mu.Unlock()
+			return r, true
+		case op.Action == "send" && err == nil && r.Status == "accepted":
+			turn.request = operation{Action: "final", ID: op.ID, Admission: r.Admission}
+			a.mu.Unlock()
+			continue
+		case op.Action == "send":
+			turn.request.Replay = true
+		}
+		a.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	return helperResult{}, false
+}
