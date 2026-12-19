@@ -34,3 +34,29 @@ func TestOrcaMediaOwnsExactAttachmentBytes(t *testing.T) {
 		t.Fatal("binary document entered the UTF-8 upload path")
 	}
 }
+
+func TestOrcaMediaValidatesFinalImages(t *testing.T) {
+	picture := func(width int) []byte {
+		t.Helper()
+		var encoded bytes.Buffer
+		if err := png.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, width, 1))); err != nil {
+			t.Fatal(err)
+		}
+		return encoded.Bytes()
+	}
+	valid := outputImage{MimeType: "image/png", Data: picture(1)}
+	if !validOutputImages([]outputImage{valid}) {
+		t.Fatal("valid PNG refused")
+	}
+	for _, invalid := range [][]outputImage{
+		{{MimeType: "image/png", Data: picture(2049)}},
+		{{MimeType: "image/png", Data: valid.Data[:len(valid.Data)-20]}},
+		{{MimeType: "image/jpeg", Data: valid.Data}},
+		{{MimeType: "image/png", Data: append(bytes.Clone(valid.Data), make([]byte, 256<<10)...)}},
+		{valid, valid, valid},
+	} {
+		if validOutputImages(invalid) {
+			t.Fatal("unsupported final image accepted")
+		}
+	}
+}

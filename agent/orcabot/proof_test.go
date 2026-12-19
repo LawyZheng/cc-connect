@@ -41,6 +41,35 @@ const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
 }[method]})});
 (async () => {
   a.equal((await run(op, fake(page))).text, "bound");
+  const pixels = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kJyEAAAAASUVORK5CYII=";
+  const imageBlock = {type:"image-ref", url:"data:image/png;base64,"+pixels};
+  const withImage = structuredClone(page);
+  withImage.items[2].body.blocks.push(imageBlock);
+  const imageOp = {...op, inlineImages:true};
+  const mixed = await run(imageOp, fake(withImage));
+  a.equal(mixed.text, "bound");
+  a.deepEqual(mixed.images, [{mimeType:"image/png", data:pixels}]);
+  a.equal(mixed.proof.final, "final");
+  a.equal((await run(op, fake(withImage))).status, "held");
+  withImage.items[2].body.blocks = [imageBlock];
+  const only = await run({...imageOp, structured:true}, fake(withImage));
+  a.equal(only.text, "");
+  a.deepEqual(only.images, mixed.images);
+  for (const bad of [
+    {...imageBlock, path:"/untrusted.png"},
+    {...imageBlock, url:"https://example.test/image.png"},
+    {...imageBlock, url:"data:image/png;base64,YQ=="},
+    {...imageBlock, url:imageBlock.url+"\n"},
+    {...imageBlock, url:"data:image/jpeg;base64,"+pixels},
+    {...imageBlock, url:"data:image/png;base64,"+Buffer.concat([Buffer.from(pixels,"base64"), Buffer.alloc(256*1024)]).toString("base64")},
+    {...imageBlock, truncated:true},
+  ]) {
+    withImage.items[2].body.blocks = [bad];
+    a.equal((await run(imageOp, fake(withImage))).status, "held");
+  }
+  withImage.items[2].body.blocks = [imageBlock];
+  withImage.items[2].turnScope.turnItemId = "unrelated";
+  a.equal((await run(imageOp, fake(withImage))).status, "held");
   a.equal((await run(op, fake(page, "shared"))).status, "held");
   const running = structuredClone(page);
   running.items[1].body.state = "running";

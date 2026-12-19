@@ -290,6 +290,7 @@ type Event struct {
 	SessionID                string         // agent-managed session ID for conversation continuity
 	RequestID                string         // unique request ID for EventPermissionRequest
 	Questions                []UserQuestion // populated when ToolName == "AskUserQuestion"
+	Images                   []ImageAttachment
 	Done                     bool
 	Error                    error
 	InputTokens              int // token usage from agent result events

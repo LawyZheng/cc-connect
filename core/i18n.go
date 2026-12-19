@@ -158,6 +158,8 @@ func (i *I18n) SetLang(lang Language) {
 // Message keys
 type MsgKey string
 
+const MsgOutputImageDeliveryFailed MsgKey = "output_image_delivery_failed"
+
 const MsgExternalCancellationUnconfirmed MsgKey = "external_cancellation_unconfirmed"
 
 const (
@@ -836,6 +838,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "❌ %s: %v",
 		LangJapanese:           "❌ %s: %v",
 		LangSpanish:            "❌ %s: %v",
+	},
+	MsgOutputImageDeliveryFailed: {
+		LangEnglish:            "The platform could not deliver all images in the reply.",
+		LangChinese:            "此平台未能发送回复中的全部图片。",
+		LangTraditionalChinese: "此平台未能傳送回覆中的所有圖片。",
+		LangJapanese:           "プラットフォームですべての返信画像を送信できませんでした。",
+		LangSpanish:            "La plataforma no pudo entregar todas las imágenes de la respuesta.",
 	},
 	MsgEmptyResponse: {
 		LangEnglish:            "(empty response)",

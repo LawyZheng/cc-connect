@@ -2351,3 +2351,58 @@ func TestCUJ_D20_BoundAgentRejectsGenericIngress(t *testing.T) {
 		}
 	}
 }
+
+type cujImagePlatform struct {
+	*stubPlatformEngine
+	images chan string
+}
+
+func (p *cujImagePlatform) SendImage(_ context.Context, route any, img ImageAttachment) error {
+	p.images <- fmt.Sprintf("%s:%s", route, img.Data)
+	return nil
+}
+
+func TestCUJ_D21_FinalImagesKeepOriginalReplyContext(t *testing.T) {
+	p := &cujImagePlatform{stubPlatformEngine: &stubPlatformEngine{n: "test"}, images: make(chan string, 4)}
+	a := &cujAgent{}
+	e := NewEngine("test", a, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	defer e.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	for _, turn := range []struct{ key, route, image, caption string }{
+		{"test:A", "first-thread", "one", "first caption"},
+		{"test:B", "second-thread", "two", ""},
+		{"test:A", "third-thread", "three", "third caption"},
+	} {
+		final := Event{Type: EventResult, Done: true, Content: turn.caption,
+			Images: []ImageAttachment{{Data: []byte(turn.image)}}}
+		a.mu.Lock()
+		if turn.image == "three" {
+			session := a.sessions[0]
+			session.mu.Lock()
+			session.nextEventOverride = &final
+			session.mu.Unlock()
+		} else {
+			a.nextSessionEvents = []Event{final}
+		}
+		a.mu.Unlock()
+		e.ReceiveMessage(p, &Message{SessionKey: turn.key, Platform: "test", UserID: "user",
+			MessageID: turn.image, Content: turn.image, ReplyCtx: turn.route})
+		select {
+		case got := <-p.images:
+			if want := turn.route + ":" + turn.image; got != want {
+				t.Fatalf("image delivered as %q, want %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("no image delivered to %s", turn.route)
+		}
+		if turn.caption != "" {
+			env := cujEnv{t: t, plat: p.stubPlatformEngine}
+			env.waitFor(turn.caption, time.Second, func() bool { return slices.Contains(p.getSent(), turn.caption) })
+		}
+	}
+	if slices.Contains(p.getSent(), "(empty response)") {
+		t.Fatal("image-only reply also sent an empty response")
+	}
+}

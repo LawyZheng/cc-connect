@@ -10,6 +10,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +37,12 @@ func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
 }
 
 func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
+	var pixels bytes.Buffer
+	if err := png.Encode(&pixels, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	inlinePNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pixels.Bytes())
+
 	binary := os.Getenv("CC_ORCABOT_SMOKE_BINARY")
 	if !filepath.IsAbs(binary) {
 		t.Fatal("set CC_ORCABOT_SMOKE_BINARY to the absolute path of a slack_smoke build")
@@ -187,7 +196,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 						case 2:
 							// A complete journal without an accepted submission
 							// is still pending for an ambiguous structured write.
-							result = syntheticJournal(admitted[:5], params, normal, strict, mediaDigests)
+							result = syntheticJournal(admitted[:5], params, normal, strict, mediaDigests, inlinePNG)
 							page := result.(fixtureJSON)["page"].(fixtureJSON)
 							page["hasOlder"] = false
 							break
@@ -207,7 +216,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 							"submissions": []fixtureJSON{}, "removedItemIds": []string{},
 						}}
 					case !normal && len(admitted) >= 7:
-						result = syntheticJournal(admitted[6:], params, normal, strict, mediaDigests)
+						result = syntheticJournal(admitted[6:], params, normal, strict, mediaDigests, inlinePNG)
 						if len(admitted) == 7 && params["direction"] == "before" && !driftInjected {
 							page := result.(fixtureJSON)["page"].(fixtureJSON)
 							cursor := page["liveCursor"].(fixtureJSON)
@@ -216,7 +225,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 							driftInjected = true
 						}
 					default:
-						result = syntheticJournal(admitted, params, normal, strict, mediaDigests)
+						result = syntheticJournal(admitted, params, normal, strict, mediaDigests, inlinePNG)
 					}
 					if !normal && len(admitted) >= 7 {
 						page := result.(fixtureJSON)["page"].(fixtureJSON)
@@ -242,6 +251,32 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 	serve := http.NewServeMux()
 	serve.HandleFunc("/auth.test", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "team_id": "TTEST", "user_id": "UBOT", "bot_id": "BTEST"})
+	})
+	imagesPosted := make(chan string, 2)
+	outputDigests := make(chan string, 2)
+	serve.HandleFunc("/files.getUploadURLExternal", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("filename") != "orca-image-1.png" {
+			fixtureErrors <- "unexpected inline image name"
+		}
+		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "upload_url": "http://" + r.Host + "/upload-output", "file_id": "FOUTPUT"})
+	})
+	serve.HandleFunc("/upload-output", func(w http.ResponseWriter, r *http.Request) {
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, "missing image", http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		data, err := io.ReadAll(file)
+		if err != nil {
+			http.Error(w, "image read failed", http.StatusBadRequest)
+			return
+		}
+		outputDigests <- fmt.Sprintf("%x", sha256.Sum256(data))
+	})
+	serve.HandleFunc("/files.completeUploadExternal", func(w http.ResponseWriter, r *http.Request) {
+		imagesPosted <- r.FormValue("channel_id") + "|" + r.FormValue("thread_ts") + "|" + <-outputDigests
+		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "files": []fixtureJSON{{"id": "FOUTPUT", "title": "orca-image-1.png"}}})
 	})
 	var mediaTS atomic.Value
 	serve.HandleFunc("/files.info", func(w http.ResponseWriter, r *http.Request) {
@@ -317,7 +352,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 		default:
 			if normal && strings.HasPrefix(r.FormValue("text"), "normal result ") {
 				posted <- r.FormValue("thread_ts") + "|" + r.FormValue("text")
-			} else if !normal || strings.Contains(r.FormValue("text"), "must never be posted") {
+			} else if !normal || strings.Contains(r.FormValue("text"), "must never be posted") || (strict && r.FormValue("text") == "(empty response)") {
 				fixtureErrors <- "post text or destination differs"
 			}
 		}
@@ -417,6 +452,10 @@ app_token = "xapp-fixture"
 		if got := smokeReceive(t, ctx, posted); got != "CFIRST|"+ts(3)+"|0" {
 			t.Fatalf("unexpected first qualified reply: %s", got)
 		}
+		digest := fmt.Sprintf("%x", sha256.Sum256(pixels.Bytes()))
+		if got := smokeReceive(t, ctx, imagesPosted); got != "CFIRST|"+ts(3)+"|"+digest {
+			t.Fatalf("mixed image output went to %q", got)
+		}
 		want := map[string]int{"CFIRST|" + ts(3): 1, "GSECOND|" + ts(1): 1, "DTEST|": 1}
 		for range 3 {
 			got := smokeReceive(t, ctx, posted)
@@ -453,6 +492,11 @@ app_token = "xapp-fixture"
 		if got := smokeReceive(t, followup, posted); got != "DTEST|"+ts(2)+"|6" {
 			t.Fatalf("next lease did not receive only its own reply: %q", got)
 		}
+		send(socket, "ImageOnly", ts(14), ts(1))
+		_ = smokeReceive(t, followup, mutations)
+		if got := smokeReceive(t, followup, imagesPosted); got != "DTEST|"+ts(1)+"|"+digest {
+			t.Fatalf("image-only output went to %q", got)
+		}
 		select {
 		case err := <-fixtureErrors:
 			t.Fatal(err)
@@ -460,7 +504,7 @@ app_token = "xapp-fixture"
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(receipts) != 5 || len(mediaDigests) != 2 || len(admitted) != 7 {
+		if len(receipts) != 6 || len(mediaDigests) != 2 || len(admitted) != 8 {
 			t.Fatalf("got %d text and %d structured native operations (%d total)", len(receipts), len(mediaDigests), len(admitted))
 		}
 		return
@@ -592,7 +636,7 @@ func smokeReceive[T any](t *testing.T, ctx context.Context, values <-chan T) T {
 	}
 }
 
-func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool, mediaDigests map[string]string) fixtureJSON {
+func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool, mediaDigests map[string]string, inlinePNG string) fixtureJSON {
 	item := func(id string, seq int, scope string, body fixtureJSON) fixtureJSON {
 		return fixtureJSON{"itemId": id, "sequence": seq, "revision": 1, "observedAt": 1, "turnScope": fixtureJSON{"kind": "turn", "turnItemId": scope}, "body": body}
 	}
@@ -609,6 +653,14 @@ func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool
 				text += " <!channel> <@UTEST> <javascript:unsafe|link>"
 			}
 			final = message(text)
+			if strict && (index == 0 || index == 7) {
+				image := fixtureJSON{"type": "image-ref", "url": inlinePNG}
+				if index == 0 {
+					final["blocks"] = append(final["blocks"].([]fixtureJSON), image)
+				} else {
+					final["blocks"] = []fixtureJSON{image}
+				}
+			}
 		} else if index == 2 {
 			final = message(strings.Repeat("a", 3001))
 		}
