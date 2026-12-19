@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,11 +26,12 @@ import (
 type fixtureJSON = map[string]any
 
 func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
-	t.Run("normal", func(t *testing.T) { runOrcaBotSocketSmoke(t, true) })
-	t.Run("legacy", func(t *testing.T) { runOrcaBotSocketSmoke(t, false) })
+	t.Run("normal", func(t *testing.T) { runOrcaBotSocketSmoke(t, true, false) })
+	t.Run("strict", func(t *testing.T) { runOrcaBotSocketSmoke(t, true, true) })
+	t.Run("legacy", func(t *testing.T) { runOrcaBotSocketSmoke(t, false, false) })
 }
 
-func runOrcaBotSocketSmoke(t *testing.T, normal bool) {
+func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 	binary := os.Getenv("CC_ORCABOT_SMOKE_BINARY")
 	if !filepath.IsAbs(binary) {
 		t.Fatal("set CC_ORCABOT_SMOKE_BINARY to the absolute path of a slack_smoke build")
@@ -62,6 +64,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal bool) {
 	fixtureErrors := make(chan string, 8)
 	var receipts = make(map[string]fixtureJSON)
 	var admitted []string
+	var releaseFirst atomic.Bool
 	var mu sync.Mutex
 	go func() {
 		for {
@@ -121,6 +124,10 @@ func runOrcaBotSocketSmoke(t *testing.T, normal bool) {
 					}
 					result = fixtureJSON{"status": "accepted", "receipt": receipt}
 				case "agent.wait":
+					if strict && params["requestId"] == admitted[0] && !releaseFirst.Load() {
+						result = fixtureJSON{"requestId": params["requestId"], "orcaSessionId": "chat", "status": "timed_out"}
+						break
+					}
 					if len(admitted) == 7 && driftInjected {
 						driftRetries <- params["requestId"].(string)
 					}
@@ -137,7 +144,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal bool) {
 							"submissions": []fixtureJSON{}, "removedItemIds": []string{},
 						}}
 					case len(admitted) >= 7:
-						result = syntheticJournal(admitted[6:], params, normal)
+						result = syntheticJournal(admitted[6:], params, normal, strict)
 						if len(admitted) == 7 && params["direction"] == "before" && !driftInjected {
 							page := result.(fixtureJSON)["page"].(fixtureJSON)
 							cursor := page["liveCursor"].(fixtureJSON)
@@ -146,7 +153,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal bool) {
 							driftInjected = true
 						}
 					default:
-						result = syntheticJournal(admitted, params, normal)
+						result = syntheticJournal(admitted, params, normal, strict)
 					}
 					if len(admitted) >= 7 {
 						page := result.(fixtureJSON)["page"].(fixtureJSON)
@@ -170,6 +177,9 @@ func runOrcaBotSocketSmoke(t *testing.T, normal bool) {
 	posted := make(chan string, 8)
 	acks := make(chan string, 8)
 	serve := http.NewServeMux()
+	serve.HandleFunc("/auth.test", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "team_id": "TTEST", "user_id": "UBOT", "bot_id": "BTEST"})
+	})
 	serve.HandleFunc("/apps.connections.open", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "url": "ws://" + r.Host + "/socket"})
 	})
@@ -195,7 +205,25 @@ func runOrcaBotSocketSmoke(t *testing.T, normal bool) {
 		}
 	})
 	serve.HandleFunc("/chat.postMessage", func(w http.ResponseWriter, r *http.Request) {
-		if r.FormValue("channel") != "DTEST" {
+		channel := r.FormValue("channel")
+		if strict && channel == "CFIRST" && strings.HasPrefix(r.FormValue("text"), "📬 Message received") {
+			if r.FormValue("mrkdwn") != "false" || r.FormValue("parse") != "none" {
+				fixtureErrors <- "queue acknowledgement enabled shared markup"
+			}
+			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
+			return
+		}
+		if strict && strings.HasPrefix(r.FormValue("text"), "normal result ") {
+			text := r.FormValue("text")
+			if channel != "DTEST" && (!strings.HasSuffix(text, " &lt;!channel&gt; &lt;@UTEST&gt; &lt;javascript:unsafe|link&gt;") ||
+				r.FormValue("mrkdwn") != "false" || r.FormValue("parse") != "none") {
+				fixtureErrors <- "strict channel rendered active markup"
+			}
+			posted <- channel + "|" + r.FormValue("thread_ts") + "|" + strings.Fields(text)[2]
+			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
+			return
+		}
+		if channel != "DTEST" {
 			fixtureErrors <- "post text or destination differs"
 		}
 		switch r.FormValue("text") {
@@ -222,6 +250,16 @@ owner_reports = true`
 	if normal {
 		legacy = ""
 	}
+	policy := `allow_from = "UTEST"`
+	if strict {
+		policy = `allow_from = "*"
+strict_app = "ATEST"
+strict_team = "TTEST"
+strict_owner = "UTEST"
+strict_dm = "DTEST"
+mention_channels = ["CFIRST", "GSECOND"]
+mention_senders = ["UMEMBER"]`
+	}
 	write(config, []byte(fmt.Sprintf(`data_dir = %q
 [[projects]]
 name = "fixture"
@@ -237,8 +275,8 @@ type = "slack"
 [projects.platforms.options]
 bot_token = "xoxb-fixture"
 app_token = "xapp-fixture"
-allow_from = "UTEST"
-`, filepath.Join(profile, "cc"), profile, legacy)))
+%s
+`, filepath.Join(profile, "cc"), profile, legacy, policy)))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 	defer cancel()
@@ -252,19 +290,74 @@ allow_from = "UTEST"
 		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 		return cmd
 	}
-	send := func(conn *websocket.Conn, envelope, ts, thread string) {
+	sendEvent := func(conn *websocket.Conn, envelope, team string, event fixtureJSON) {
 		t.Helper()
 		err := conn.WriteJSON(fixtureJSON{"type": "events_api", "envelope_id": envelope, "payload": fixtureJSON{
-			"type": "event_callback", "team_id": "TTEST", "api_app_id": "ATEST", "event_id": "Ev" + envelope,
-			"event": fixtureJSON{"type": "message", "channel_type": "im", "channel": "DTEST", "user": "UTEST",
-				"text": "input", "ts": ts, "thread_ts": thread},
+			"type": "event_callback", "team_id": team, "api_app_id": "ATEST", "event_id": "Ev" + envelope, "event": event,
 		}})
 		if err != nil || smokeReceive(t, ctx, acks) != envelope {
 			t.Fatalf("socket message was not acknowledged: %v", err)
 		}
 	}
+	send := func(conn *websocket.Conn, envelope, ts, thread string) {
+		t.Helper()
+		sendEvent(conn, envelope, "TTEST", fixtureJSON{"type": "message", "channel_type": "im", "channel": "DTEST", "user": "UTEST",
+			"text": "input", "ts": ts, "thread_ts": thread})
+	}
 	first := start()
 	socket := smokeReceive(t, ctx, connections)
+	if strict {
+		now := time.Now().Unix()
+		ts := func(n int) string { return fmt.Sprintf("%d.%06d", now, n) }
+		mention := func(channel, user string, n int, thread string) fixtureJSON {
+			return fixtureJSON{"type": "app_mention", "channel": channel, "user": user, "text": "<@UBOT> same input",
+				"ts": ts(n), "thread_ts": thread}
+		}
+		a := mention("CFIRST", "UMEMBER", 3, "")
+		sendEvent(socket, "A", "TTEST", a)
+		_ = smokeReceive(t, ctx, mutations)
+		sendEvent(socket, "DuplicateA", "TTEST", a)
+		chatter := mention("CFIRST", "UMEMBER", 4, ts(3))
+		chatter["type"] = "message"
+		sendEvent(socket, "Chatter", "TTEST", chatter)
+		sendEvent(socket, "WrongTeam", "TOTHER", mention("CFIRST", "UMEMBER", 5, ts(3)))
+		sendEvent(socket, "Unauthorized", "TTEST", mention("CFIRST", "UOTHER", 6, ts(3)))
+		media := mention("CFIRST", "UMEMBER", 7, ts(3))
+		media["files"] = []fixtureJSON{{"id": "FTEST"}}
+		sendEvent(socket, "UnsupportedMedia", "TTEST", media)
+		sendEvent(socket, "B", "TTEST", mention("GSECOND", "UMEMBER", 8, ts(1)))
+		sendEvent(socket, "AAgain", "TTEST", mention("CFIRST", "UMEMBER", 9, ts(3)))
+		send(socket, "OwnerDM", ts(10), "")
+		releaseFirst.Store(true)
+		if got := smokeReceive(t, ctx, posted); got != "CFIRST|"+ts(3)+"|0" {
+			t.Fatalf("unexpected first qualified reply: %s", got)
+		}
+		want := map[string]int{"CFIRST|" + ts(3): 1, "GSECOND|" + ts(1): 1, "DTEST|": 1}
+		for range 3 {
+			got := smokeReceive(t, ctx, posted)
+			key := got[:strings.LastIndex(got, "|")]
+			if want[key] != 1 {
+				t.Fatalf("unexpected reply route or duplicate: %s", got)
+			}
+			delete(want, key)
+		}
+		for range 4 {
+			if handle := smokeReceive(t, ctx, handles); handle != "" {
+				t.Fatal("strict normal mode issued a legacy report grant")
+			}
+		}
+		select {
+		case err := <-fixtureErrors:
+			t.Fatal(err)
+		default:
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(receipts) != 4 {
+			t.Fatalf("got %d native operations, want 4", len(receipts))
+		}
+		return
+	}
 	if normal {
 		// Normal Slack intake has an age gate and derives reply context from
 		// each event. The normal agent has no Slack settings or report grants.
@@ -392,7 +485,7 @@ func smokeReceive[T any](t *testing.T, ctx context.Context, values <-chan T) T {
 	}
 }
 
-func syntheticJournal(admitted []string, params fixtureJSON, normal bool) fixtureJSON {
+func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool) fixtureJSON {
 	item := func(id string, seq int, scope string, body fixtureJSON) fixtureJSON {
 		return fixtureJSON{"itemId": id, "sequence": seq, "revision": 1, "observedAt": 1, "turnScope": fixtureJSON{"kind": "turn", "turnItemId": scope}, "body": body}
 	}
@@ -404,7 +497,11 @@ func syntheticJournal(admitted []string, params fixtureJSON, normal bool) fixtur
 	for index, id := range admitted {
 		final := message("verified final")
 		if normal {
-			final = message(fmt.Sprintf("normal result %d", index))
+			text := fmt.Sprintf("normal result %d", index)
+			if strict {
+				text += " <!channel> <@UTEST> <javascript:unsafe|link>"
+			}
+			final = message(text)
 		} else if index == 2 {
 			final = message(strings.Repeat("a", 3001))
 		}

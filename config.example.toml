@@ -2175,3 +2175,10 @@ app_secret = "your-feishu-app-secret"
 # bot_token = "${ORCA_SLACK_BOT_TOKEN}"
 # app_token = "${ORCA_SLACK_APP_TOKEN}"
 # allow_from = "U..."
+# Optional strict text policy on the Slack platform (standard Agent mode).
+# strict_app = "A..."
+# strict_team = "T..."
+# strict_owner = "U..."
+# strict_dm = "D..."
+# mention_channels = ["C...", "G..."]
+# mention_senders = ["U..."]

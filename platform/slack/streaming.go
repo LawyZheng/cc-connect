@@ -26,6 +26,9 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 	if !ok {
 		return nil, fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
+	if p.mentions != nil {
+		return nil, fmt.Errorf("slack: strict mode uses final replies")
+	}
 	opts := []slack.MsgOption{
 		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
 	}

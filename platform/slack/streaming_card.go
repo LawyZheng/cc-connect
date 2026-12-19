@@ -54,6 +54,9 @@ func (p *Platform) CreateStreamingCard(ctx context.Context, rctx any) (core.Stre
 	if !ok {
 		return nil, fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
+	if p.mentions != nil {
+		return nil, fmt.Errorf("slack: strict mode uses final replies")
+	}
 	return &slackStreamingCard{client: p.client, channel: rc.channel, threadTS: rc.timestamp}, nil
 }
 
