@@ -18,7 +18,10 @@ type sendRecord struct {
 }
 
 type recordingAgent struct {
-	session *recordingSession
+	mu      sync.Mutex
+	session *recordingSession // First session, configured directly by single-session tests.
+	started []*recordingSession
+	stopped bool
 }
 
 func newRecordingAgent() *recordingAgent {
@@ -28,8 +31,18 @@ func newRecordingAgent() *recordingAgent {
 func (a *recordingAgent) Name() string { return "recording-agent" }
 
 func (a *recordingAgent) StartSession(_ context.Context, sessionID string) (core.AgentSession, error) {
-	a.session.setID(sessionID)
-	return a.session, nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped {
+		return nil, errors.New("agent stopped")
+	}
+	session := a.session
+	if len(a.started) != 0 {
+		session = newRecordingSession()
+	}
+	session.setID(sessionID)
+	a.started = append(a.started, session)
+	return session, nil
 }
 
 func (a *recordingAgent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
@@ -37,7 +50,20 @@ func (a *recordingAgent) ListSessions(_ context.Context) ([]core.AgentSessionInf
 }
 
 func (a *recordingAgent) Stop() error {
-	return a.session.Close()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped {
+		return nil
+	}
+	a.stopped = true
+	if len(a.started) == 0 {
+		return a.session.Close()
+	}
+	var err error
+	for _, session := range a.started {
+		err = errors.Join(err, session.Close())
+	}
+	return err
 }
 
 type recordingSession struct {
@@ -421,7 +447,6 @@ func TestSendToSessionWithAttachmentsRequiresSessionWhenMultipleSessionsHaveAtta
 
 	engine.ReceiveMessage(platform, first)
 	engine.ReceiveMessage(platform, second)
-	agent.session.waitRecords(t, 2)
 	// Before the ambiguous send, both turns produce text only.
 	deadline := time.After(2 * time.Second)
 	for {
@@ -456,6 +481,21 @@ func TestSendToSessionWithAttachmentsRequiresSessionWhenMultipleSessionsHaveAtta
 		}
 	}
 
+	agent.mu.Lock()
+	started := append([]*recordingSession(nil), agent.started...)
+	agent.mu.Unlock()
+	if len(started) != 2 {
+		t.Fatalf("started %d agent sessions, want two", len(started))
+	}
+	prompts := map[string]bool{first.Content: true, second.Content: true}
+	for _, session := range started {
+		records := session.waitRecords(t, 1)
+		if len(records) != 1 || !prompts[records[0].prompt] {
+			t.Fatalf("session did not receive one distinct prompt: %#v", records)
+		}
+		delete(prompts, records[0].prompt)
+	}
+
 	err := engine.SendToSessionWithAttachments(
 		"",
 		"ambiguous",
@@ -478,4 +518,38 @@ func containsText(texts []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestRecordingAgentSeparatesSessionEvents(t *testing.T) {
+	agent := newRecordingAgent()
+	t.Cleanup(func() { _ = agent.Stop() })
+	first, err := agent.StartSession(context.Background(), "first-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := agent.StartSession(context.Background(), "second-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second || first.Events() == second.Events() ||
+		first.CurrentSessionID() != "first-id" || second.CurrentSessionID() != "second-id" {
+		t.Fatalf("logical sessions share state: same instance=%t same stream=%t ids=%q,%q",
+			first == second, first.Events() == second.Events(), first.CurrentSessionID(), second.CurrentSessionID())
+	}
+	if err := second.Send("second", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-first.Events():
+		t.Fatalf("first stream received second result: %#v", event)
+	default:
+	}
+	select {
+	case event := <-second.Events():
+		if event.Type != core.EventResult || event.Content != "media ok" || !event.Done {
+			t.Fatalf("second stream received wrong result: %#v", event)
+		}
+	default:
+		t.Fatal("second stream did not receive its result")
+	}
 }
