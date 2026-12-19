@@ -111,6 +111,28 @@ const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
     await a.rejects(run(op, changing), /history snapshot changed/);
   }
   a.equal((await run(op, budget)).reason, "history_budget");
+  const mediaFinal = {...op, structured:true};
+  const interrupted = structuredClone(page);
+  interrupted.items[1].body.state = "interrupted";
+  interrupted.items[1].body.outcome = "cancellation";
+  const result = await run(mediaFinal, fake(interrupted));
+  a.deepEqual(result, {status:"held", reason:"turn_unproven"});
+  interrupted.fence++;
+  a.deepEqual(await run(mediaFinal, fake(interrupted)), {status:"held", reason:"invalid_evidence"});
+  a.deepEqual(await run(mediaFinal, budget), {status:"held", reason:"history_budget"});
+  const malformed = structuredClone(page);
+  malformed.submissions[0].payloadFingerprint = "wrong";
+  a.deepEqual(await run(mediaFinal, fake(malformed)), {status:"held", reason:"invalid_evidence"});
+  const runningMedia = structuredClone(page);
+  runningMedia.items[1].body.state = "running";
+  delete runningMedia.items[1].body.outcome;
+  a.deepEqual(await run(mediaFinal, fake(runningMedia)), {status:"pending"});
+  runningMedia.submissions = [];
+  a.deepEqual(await run(mediaFinal, fake(runningMedia)), {status:"pending"});
+  await a.rejects(run(mediaFinal, rpcFailure), /runtime RPC unavailable/);
+  const badSchema = structuredClone(page);
+  badSchema.sessionId = "wrong";
+  await a.rejects(run(mediaFinal, fake(badSchema)), /unknown history schema/);
   for (const mutate of [
     p => p.fence++,
     p => p.submissions[0].payloadFingerprint = "other",

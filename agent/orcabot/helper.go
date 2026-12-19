@@ -20,12 +20,14 @@ const electron = "/Applications/Orca.app/Contents/MacOS/Orca"
 var helper string
 
 type operation struct {
-	Action    string          `json:"action"`
-	ID        string          `json:"id,omitempty"`
-	Text      string          `json:"text,omitempty"`
-	Handle    string          `json:"handle,omitempty"`
-	Replay    bool            `json:"replay,omitempty"`
-	Admission json.RawMessage `json:"admission,omitempty"`
+	Action     string          `json:"action"`
+	ID         string          `json:"id,omitempty"`
+	Text       string          `json:"text,omitempty"`
+	Handle     string          `json:"handle,omitempty"`
+	Replay     bool            `json:"replay,omitempty"`
+	Admission  json.RawMessage `json:"admission,omitempty"`
+	Media      []mediaFile     `json:"media,omitempty"`
+	Structured bool            `json:"structured,omitempty"`
 }
 
 type turnProof struct {
@@ -102,6 +104,10 @@ func validResult(action string, r helperResult) bool {
 	case "send":
 		return (r.Status == "accepted" && len(r.Admission) > 0) ||
 			(r.Status == "held" && r.Reason == "send_refused")
+	case "media_prepare":
+		return r.Status == "prepared" && len(r.Admission) > 0
+	case "media_send":
+		return r.Status == "attempted"
 	case "final":
 		switch r.Status {
 		case "pending":

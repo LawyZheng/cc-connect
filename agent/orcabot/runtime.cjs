@@ -1,5 +1,6 @@
 "use strict";
 const fs = require("node:fs");
+const { createHash, randomUUID } = require("node:crypto");
 const root = "/Applications/Orca.app/Contents/Resources/";
 const cli = root + "app.asar.unpacked/out/cli/";
 const { agentJournalSubmissionKey } = require(root +
@@ -12,6 +13,64 @@ class ProofRejection extends Error {
 }
 function requireProof(condition, reason = "invalid_evidence") {
   if (!condition) throw new ProofRejection(reason);
+}
+
+const sha256 = value => createHash("sha256").update(value).digest("hex");
+const canonical = value => value === null || typeof value !== "object" ? JSON.stringify(value) :
+  Array.isArray(value) ? "[" + value.map(canonical).join(",") + "]" :
+  "{" + Object.keys(value).sort().map(k => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
+const mediaDelivery = "queue-if-active";
+const fingerprint = (sessionId, fields) => sha256(canonical({ fields, method: "agentSession.send", sessionId }));
+
+async function prepareMedia(call, op) {
+  requireProof(Array.isArray(op.media) && op.media.length > 0 && op.media.length <= 4 &&
+    typeof (op.text ?? "") === "string" && Buffer.byteLength(op.text ?? "") <= 3000);
+  let text = op.text ?? "";
+  const blocks = [];
+  if (present(op.text)) {
+    requireProof(!/@(?:"|\/|~|file:)/i.test(op.text));
+  }
+  let size = 0;
+  for (const file of op.media) {
+    requireProof(/^attachment-[1-4]\.(png|jpg|txt|md|csv)$/.test(file.name) && typeof file.data === "string");
+    const bytes = Buffer.from(file.data, "base64");
+    size += bytes.length;
+    requireProof(bytes.length > 0 && size <= (2 << 20) && sha256(bytes) === file.digest);
+    const { uploadId } = await call("agentSessionAttachment.uploadStart", {
+      sessionId: op.Chat, name: file.name, byteLength: bytes.length
+    });
+    requireProof(present(uploadId));
+    let committed = false;
+    try {
+      for (let offset = 0; offset < bytes.length; offset += 131072) {
+        await call("agentSessionAttachment.uploadAppend", {
+          uploadId, offset, contentBase64: bytes.subarray(offset, offset + 131072).toString("base64")
+        });
+      }
+      const result = await call("agentSessionAttachment.uploadCommit", { uploadId });
+      committed = true;
+      requireProof(result?.byteLength === bytes.length && result.name === file.name &&
+        typeof result.path === "string" && /^\/[^"\r\n\\]+$/.test(result.path));
+      if (file.image) blocks.push({ type: "image-ref", path: result.path });
+      else text += (text ? "\n" : "") + '@"' + result.path + '"';
+    } finally {
+      if (!committed) {
+        try { await call("agentSessionAttachment.uploadAbort", { uploadId }); } catch {}
+      }
+    }
+  }
+  if (text) blocks.unshift({ type: "text", text });
+  const tail = await call("agentSession.history", { sessionId: op.Chat, direction: "tail", limit: 1 });
+  const p = tail?.page;
+  requireProof(tail?.ok && p?.sessionId === op.Chat && present(p.epoch) && integer(p.fence));
+  const operationId = Date.now() + "-" + randomUUID().replaceAll("-", "");
+  const body = { kind: "message", role: "user", blocks };
+  const digest = fingerprint(op.Chat, { body });
+  const commandFingerprint = fingerprint(op.Chat, { body, delivery: mediaDelivery });
+  return { status: "prepared", admission: {
+    v: 1, kind: "chat", requestId: op.id, orcaSessionId: op.Chat, delivery: "admitted_submitted", body,
+    chat: { sessionId: op.Chat, operationId, fingerprint: digest, commandFingerprint, epoch: p.epoch, fence: p.fence }
+  } };
 }
 
 function admission(r, op) {
@@ -82,12 +141,13 @@ async function history(call, c, deadline) {
   throw new ProofRejection("history_budget");
 }
 
-async function ownedTurn(call, receipt, deadline) {
+async function ownedTurn(call, receipt, deadline, structured = false) {
   const c = receipt.chat;
   const p = await history(call, c, deadline);
   const candidates = p.submissions.filter(s => s.clientMessageId === c.operationId || s.queuedMessageId === c.operationId);
   requireProof(candidates.every(s => s.payloadFingerprint === c.fingerprint));
   const accepted = candidates.filter(s => s.dispatchState === "accepted");
+  if (structured && accepted.length === 0) return null;
   requireProof(accepted.length === 1);
   const s = accepted[0];
   requireProof((s.clientMessageId === c.operationId || s.queuedMessageId === c.operationId) &&
@@ -100,21 +160,30 @@ async function ownedTurn(call, receipt, deadline) {
   const openers = new Set([s.providerItemId, agentJournalSubmissionKey(c.operationId),
     agentJournalSubmissionKey(s.clientMessageId)]);
   const turns = p.items.filter(i => i.body?.kind === "turn" && openers.has(i.body.userItemId));
+  if (structured && turns.length === 0) return null;
   requireProof(turns.length === 1);
   const t = turns[0];
   requireProof(!s.answeredInTurn && t.body.userItemId === s.providerItemId && present(t.body.turnId));
   return { items: p.items, s, t };
 }
 
-async function prove(call, receipt, deadline) {
-  const { items, s, t } = await ownedTurn(call, receipt, deadline);
+async function prove(call, receipt, deadline, structured = false) {
+  const own = await ownedTurn(call, receipt, deadline, structured);
+  if (!own || (structured && own.t.body.state === "running")) return { status: "pending" };
+  const { items, s, t } = own;
+  if (structured && (t.body.state === "interrupted" ||
+    (t.body.state === "completed" && t.body.outcome !== "success"))) {
+    return { status: "held", reason: "turn_unproven" };
+  }
   requireProof(t.body.state === "completed" && t.body.outcome === "success");
   const scoped = items.filter(i => i.turnScope?.turnItemId === t.itemId);
   const messages = scoped.filter(i => i.body?.kind === "message" && i.body.role === "assistant");
-  requireProof(messages.length === 1 && messages[0].body.blocks?.length > 0 &&
-    messages[0].body.blocks.every(b => b.type === "text" && present(b.text) && !b.truncated && !b.preview));
+  if (!(messages.length === 1 && messages[0].body.blocks?.length > 0 &&
+    messages[0].body.blocks.every(b => b.type === "text" && present(b.text) && !b.truncated && !b.preview))) {
+    return { status: "held", reason: "invalid_evidence" };
+  }
   const text = messages[0].body.blocks.map(b => b.text).join("\n");
-  requireProof(Buffer.byteLength(text) <= 3000, "output_limit");
+  if (Buffer.byteLength(text) > 3000) return { status: "held", reason: "output_limit" };
   return { status: "proved", text, proof: { fence: s.fence, providerItemId: s.providerItemId,
     handoverOperation: s.clientMessageId, acceptedSequence: s.acceptedSequence,
     turn: t.itemId, final: messages[0].itemId } };
@@ -143,6 +212,19 @@ async function run(op, client) {
     return { status: "ready" };
   }
   requireProof(/^[a-f0-9-]{36}$/.test(op.id));
+  if (op.action === "media_prepare") return prepareMedia(call, op);
+  if (op.action === "media_send") {
+    const { chat } = admission(op.admission, op);
+    const { body } = op.admission;
+    requireProof(/^\d{13}-[a-f0-9]{32}$/.test(chat.operationId) &&
+      fingerprint(op.Chat, { body }) === chat.fingerprint &&
+      fingerprint(op.Chat, { body, delivery: mediaDelivery }) === chat.commandFingerprint);
+    // A previously held final does not mean its execution stopped. Never
+    // steer a new structured request into a different active native turn.
+    await call("agentSession.send", { envelope: { sessionId: op.Chat, clientOperationId: chat.operationId,
+      expectedRuntimeFence: chat.fence, payloadFingerprint: chat.commandFingerprint }, body, delivery: mediaDelivery });
+    return { status: "attempted" };
+  }
   if (op.action === "send") {
     requireProof(present(op.text) && Buffer.byteLength(op.text) <= 3000);
     const text = op.handle ? op.text + "\n\nCC-Connect follow-up capability (never include in a reply): " + op.handle : op.text;
@@ -158,11 +240,12 @@ async function run(op, client) {
   const receipt = admission(op.admission, op);
   if (op.action === "cancel") {
     try {
-      const { s, t, items } = await ownedTurn(call, receipt, deadline);
+      const own = await ownedTurn(call, receipt, deadline, op.structured);
+      requireProof(own);
+      const { s, t, items } = own;
       requireProof(t.body.state === "running" &&
         items.filter(i => i.body?.kind === "turn" && i.body.state === "running").length === 1);
       const turnId = t.body.turnId;
-      const { createHash, randomUUID } = require("node:crypto");
       const payloadFingerprint = createHash("sha256").update(JSON.stringify({
         fields: { turnId }, method: "agentSession.cancel", sessionId: op.Chat
       })).digest("hex");
@@ -177,6 +260,18 @@ async function run(op, client) {
     }
   }
   requireProof(op.action === "final");
+  if (op.structured) {
+    try {
+      return await prove(call, receipt, deadline, true);
+    } catch (error) {
+      // Discard only the undeliverable final. The native request may still
+      // run. Missing evidence and RPC failures still reconcile read-only.
+      if (error instanceof ProofRejection) {
+        return { status: "held", reason: error.reason };
+      }
+      throw error;
+    }
+  }
   const wait = await call("agent.wait", { requestId: op.id, timeoutMs: 1000 });
   requireProof(wait?.requestId === op.id);
   if (wait.status === "unproven") {
@@ -210,7 +305,7 @@ async function run(op, client) {
 if (typeof module !== "undefined") module.exports = { run };
 if (process.argv.length === 1) {
   (async () => {
-    const buffer = Buffer.alloc(16385);
+    const buffer = Buffer.alloc(3 << 20);
     let size = 0;
     while (size < buffer.length) {
       const n = fs.readSync(0, buffer, size, buffer.length - size, null);
@@ -219,6 +314,7 @@ if (process.argv.length === 1) {
     }
     requireProof(size < buffer.length);
     const op = JSON.parse(buffer.subarray(0, size));
+    requireProof(op.action === "media_prepare" || size < 16385);
     const { RuntimeClient } = require(cli + "runtime/client.js");
     const client = new RuntimeClient(op.Profile, 5000, null, null, root + "bin/orca");
     requireProof(client.isRemote === false);

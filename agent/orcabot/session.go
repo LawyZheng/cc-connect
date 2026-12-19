@@ -137,8 +137,12 @@ func (s *sessionLease) Close() error {
 }
 
 func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files []core.FileAttachment) error {
-	if strings.TrimSpace(prompt) == "" || len(prompt) > maxText || len(images)+len(files) != 0 {
-		return errors.New("orcabot: this backend currently accepts only bounded plain text")
+	if len(prompt) > maxText || (strings.TrimSpace(prompt) == "" && len(images)+len(files) == 0) {
+		return errors.New("orcabot: expected bounded text or supported attachments")
+	}
+	media, err := collectMedia(images, files)
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
 	if s.closed || s.sending || !s.Alive() {
@@ -175,9 +179,25 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 		}
 	}
 	turn := &sessionTurn{owner: s, request: operation{Action: "send", ID: uuid.NewString(), Text: prompt}}
+	var prepared operation
+	if len(media) != 0 {
+		prepared = turn.request
+		prepared.Action, prepared.Media = "media_prepare", media
+		result, err := a.backend.call(turnCtx, prepared)
+		if err != nil || result.Status != "prepared" {
+			return errors.New("orcabot: attachment upload could not be prepared")
+		}
+		prepared = operation{Action: "media_send", ID: prepared.ID, Admission: result.Admission, Structured: true}
+		turn.request = prepared
+		// Record the read-only recovery state before issuing the only send.
+		turn.request.Action = "final"
+	}
 	a.mu.Lock()
 	a.pending = turn
 	a.mu.Unlock()
+	if prepared.Action == "media_send" {
+		_, _ = a.backend.call(turnCtx, prepared)
+	}
 	final, settled := a.settle(turnCtx, turn)
 	if !settled || final.Status != "proved" {
 		return errors.New("orcabot: no verified final for this request")

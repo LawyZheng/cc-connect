@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strconv"
@@ -105,46 +106,65 @@ func (p *Platform) verifyMentionBot(ctx context.Context) error {
 }
 
 func (p *Platform) strictMessage(data slackevents.EventsAPIEvent) (*core.Message, bool) {
+	msg, _, ok := p.strictInput(data, false)
+	return msg, ok
+}
+
+func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) (*core.Message, []string, bool) {
 	cb, ok := data.Data.(*slackevents.EventsAPICallbackEvent)
 	if !ok || cb.InnerEvent == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	var identity struct {
-		Team string `json:"team"`
+		Team  string `json:"team"`
+		Files []struct {
+			ID string `json:"id"`
+		} `json:"files"`
 	}
 	if json.Unmarshal(*cb.InnerEvent, &identity) != nil || (identity.Team != "" && identity.Team != cb.TeamID) {
-		return nil, false
+		return nil, nil, false
 	}
-	origin, text, valid := boundInput(data)
+	origin, text, valid := messageInput(data, withFiles)
 	if !valid {
-		origin, text, valid = mentionInput(data)
+		origin, text, valid = mentionInput(data, withFiles)
 	}
 	if !valid || !p.mentions.allows(origin) || !core.AllowList(p.allowFrom, origin.User) ||
 		origin.User == p.mentionBot || !validPolicyID(origin.User, "UW") {
-		return nil, false
+		return nil, nil, false
+	}
+	var files []string
+	if len(identity.Files) > 4 || (!withFiles && len(identity.Files) != 0) {
+		return nil, nil, false
+	}
+	for _, file := range identity.Files {
+		if !validPolicyID(file.ID, "F") || slices.Contains(files, file.ID) {
+			return nil, nil, false
+		}
+		files = append(files, file.ID)
 	}
 	seconds, _ := strconv.ParseInt(origin.Timestamp[:10], 10, 64)
 	micros, _ := strconv.ParseInt(origin.Timestamp[11:], 10, 64)
 	at := time.Unix(seconds, micros*1000)
 	// The acceptance window is no longer than the in-process dedupe window.
 	if core.IsOldMessage(at) || time.Since(at) >= time.Minute || at.After(time.Now().Add(2*time.Second)) {
-		return nil, false
+		return nil, nil, false
 	}
 	shared := origin.Kind == "app_mention"
 	if shared {
 		before, after, mentioned := strings.Cut(text, "<@"+p.mentionBot+">")
 		if !mentioned {
-			return nil, false
+			return nil, nil, false
 		}
 		text = before + after
 	}
 	text = strings.TrimSpace(text)
-	if text == "" || (strings.HasPrefix(text, "/") && (shared || (text != "/stop" && text != "/cancel"))) {
-		return nil, false
+	if (text == "" && len(files) == 0) || (strings.HasPrefix(text, "/") &&
+		(shared || len(files) != 0 || (text != "/stop" && text != "/cancel"))) {
+		return nil, nil, false
 	}
 	if p.mentionDedupe.IsDuplicate("event:"+origin.Event) ||
 		p.mentionDedupe.IsDuplicate("message:"+origin.Channel+":"+origin.Timestamp) {
-		return nil, false
+		return nil, nil, false
 	}
 	if shared {
 		text = fmt.Sprintf("Slack message from %s:\n%s", origin.User, text)
@@ -154,10 +174,10 @@ func (p *Platform) strictMessage(data slackevents.EventsAPIEvent) (*core.Message
 		Platform:   "slack", UserID: origin.User, ChannelID: origin.Channel, ChannelKey: origin.Channel,
 		MessageID: origin.Timestamp, UserMessageTimeMs: at.UnixMilli(),
 		Content: text, ReplyCtx: replyContext{channel: origin.Channel, timestamp: origin.Thread, msgTS: origin.Timestamp, origin: origin},
-	}, true
+	}, files, true
 }
 
-func mentionInput(data slackevents.EventsAPIEvent) (core.BoundOrigin, string, bool) {
+func mentionInput(data slackevents.EventsAPIEvent, allowFiles bool) (core.BoundOrigin, string, bool) {
 	cb, ok := data.Data.(*slackevents.EventsAPICallbackEvent)
 	if data.Type != slackevents.CallbackEvent || !ok || cb.InnerEvent == nil || !boundEventID.MatchString(cb.EventID) {
 		return core.BoundOrigin{}, "", false
@@ -177,9 +197,10 @@ func mentionInput(data slackevents.EventsAPIEvent) (core.BoundOrigin, string, bo
 		Upload             bool            `json:"upload"`
 		Files, Attachments []json.RawMessage
 	}
-	if json.Unmarshal(*cb.InnerEvent, &extra) != nil || extra.Subtype != "" ||
-		extra.AppID != "" || len(extra.BotProfile) != 0 || extra.Upload ||
-		len(extra.Files) != 0 || len(extra.Attachments) != 0 {
+	if json.Unmarshal(*cb.InnerEvent, &extra) != nil ||
+		(extra.Subtype != "" && !(allowFiles && extra.Subtype == "file_share" && len(extra.Files) != 0)) ||
+		extra.AppID != "" || len(extra.BotProfile) != 0 || (extra.Upload && !(allowFiles && len(extra.Files) != 0)) ||
+		(!allowFiles && len(extra.Files) != 0) || len(extra.Attachments) != 0 {
 		return core.BoundOrigin{}, "", false
 	}
 	return core.BoundOrigin{App: cb.APIAppID, Team: cb.TeamID, Channel: ev.Channel, User: ev.User,
@@ -192,7 +213,11 @@ func (p *Platform) handleStrictEvent(evt socketmode.Event) {
 	}
 	if evt.Type == socketmode.EventTypeEventsAPI && evt.Request != nil {
 		if data, ok := evt.Data.(slackevents.EventsAPIEvent); ok {
-			if message, valid := p.strictMessage(data); valid {
+			if message, files, valid := p.strictInput(data, true); valid {
+				if len(files) != 0 && p.loadStrictFiles(message, files) != nil {
+					slog.Warn("slack: strict attachment rejected")
+					return
+				}
 				p.handler(p, message)
 			}
 		}
