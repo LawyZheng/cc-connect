@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -69,6 +70,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 	var receipts = make(map[string]fixtureJSON)
 	var admitted []string
 	var releaseFirst atomic.Bool
+	var recoveryReads atomic.Int32
 	var mu sync.Mutex
 	go func() {
 		for {
@@ -98,12 +100,15 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 					}
 					result = fixtureJSON{"chats": []fixtureJSON{{"id": "chat", "home": true, "closed": false}}}
 				case "agent.send":
+					if strict && len(mediaDigests) == 2 && recoveryReads.Load() < 3 {
+						fixtureErrors <- "new turn bypassed incomplete structured recovery"
+					}
 					id, _ := request["orchestrationRequestId"].(string)
 					mu.Lock()
 					receipt, known := receipts[id]
 					if !known {
 						epoch := "epoch"
-						if len(admitted) >= 6 {
+						if !normal && len(admitted) >= 6 {
 							epoch = "new-epoch"
 						}
 						receipt = fixtureJSON{"v": 1, "kind": "chat", "requestId": id, "orcaSessionId": "chat", "delivery": "admitted_queued",
@@ -147,11 +152,16 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 					if string(uploaded) != document || !strings.Contains(string(body), `attachment-1.txt`) {
 						fixtureErrors <- "structured send did not use committed content"
 					}
+					fields := fixtureJSON{"body": params["body"], "delivery": "queue-if-active"}
+					if params["delivery"] != "queue-if-active" || envelope["payloadFingerprint"] != syntheticSendFingerprint(fields) {
+						fixtureErrors <- "structured send did not bind non-steering queue delivery"
+					}
+					delete(fields, "delivery")
 					mu.Lock()
 					if _, duplicate := mediaDigests[id]; duplicate {
 						fixtureErrors <- "uncertain structured send was repeated"
 					}
-					mediaDigests[id] = envelope["payloadFingerprint"].(string)
+					mediaDigests[id] = syntheticSendFingerprint(fields)
 					admitted = append(admitted, id)
 					mu.Unlock()
 					mutations <- id
@@ -168,17 +178,35 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 					}
 					result = fixtureJSON{"requestId": params["requestId"], "orcaSessionId": "chat", "status": "done", "turn": "own", "outcome": "success"}
 				case "agentSession.history":
+					if strict && len(admitted) == 6 {
+						switch recoveryReads.Add(1) {
+						case 1:
+							// A read error cannot prove the old send is settled.
+							_ = json.NewEncoder(conn).Encode(fixtureJSON{"ok": false, "id": request["id"]})
+							return
+						case 2:
+							// A complete journal without an accepted submission
+							// is still pending for an ambiguous structured write.
+							result = syntheticJournal(admitted[:5], params, normal, strict, mediaDigests)
+							page := result.(fixtureJSON)["page"].(fixtureJSON)
+							page["hasOlder"] = false
+							break
+						}
+						if result != nil {
+							break
+						}
+					}
 					switch {
-					case len(admitted) >= 9:
+					case !normal && len(admitted) >= 9:
 						result = syntheticBudgetPage(params)
-					case len(admitted) == 6:
+					case !normal && len(admitted) == 6:
 						result = fixtureJSON{"ok": true, "page": fixtureJSON{
 							"sessionId": "chat", "epoch": "new-epoch", "direction": "tail", "fence": 4,
 							"liveCursor": fixtureJSON{"epoch": "new-epoch", "sequence": 0},
 							"hasOlder":   false, "hasNewer": false, "items": []fixtureJSON{},
 							"submissions": []fixtureJSON{}, "removedItemIds": []string{},
 						}}
-					case len(admitted) >= 7:
+					case !normal && len(admitted) >= 7:
 						result = syntheticJournal(admitted[6:], params, normal, strict, mediaDigests)
 						if len(admitted) == 7 && params["direction"] == "before" && !driftInjected {
 							page := result.(fixtureJSON)["page"].(fixtureJSON)
@@ -190,7 +218,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 					default:
 						result = syntheticJournal(admitted, params, normal, strict, mediaDigests)
 					}
-					if len(admitted) >= 7 {
+					if !normal && len(admitted) >= 7 {
 						page := result.(fixtureJSON)["page"].(fixtureJSON)
 						page["epoch"] = "new-epoch"
 						page["liveCursor"].(fixtureJSON)["epoch"] = "new-epoch"
@@ -263,6 +291,10 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 			if r.FormValue("mrkdwn") != "false" || r.FormValue("parse") != "none" {
 				fixtureErrors <- "queue acknowledgement enabled shared markup"
 			}
+			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
+			return
+		}
+		if strict && channel == "CFIRST" && r.FormValue("text") == "❌ Error: orcabot: no verified final for this request" {
 			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
 			return
 		}
@@ -408,6 +440,19 @@ app_token = "xapp-fixture"
 		if got := smokeReceive(t, ctx, posted); got != "CFIRST|"+ts(3)+"|4" {
 			t.Fatalf("structured result went to %q", got)
 		}
+		mediaTS.Store(ts(12))
+		file["ts"] = ts(12)
+		sendEvent(socket, "InterruptedMedia", "TTEST", file)
+		interruptedID := smokeReceive(t, ctx, mutations)
+		followup, endFollowup := context.WithTimeout(ctx, 8*time.Second)
+		defer endFollowup()
+		send(socket, "AfterInterruptedMedia", ts(13), ts(2))
+		if got := smokeReceive(t, followup, mutations); got == interruptedID {
+			t.Fatal("old structured operation was reused by another lease")
+		}
+		if got := smokeReceive(t, followup, posted); got != "DTEST|"+ts(2)+"|6" {
+			t.Fatalf("next lease did not receive only its own reply: %q", got)
+		}
 		select {
 		case err := <-fixtureErrors:
 			t.Fatal(err)
@@ -415,8 +460,8 @@ app_token = "xapp-fixture"
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(receipts) != 4 || len(mediaDigests) != 1 {
-			t.Fatalf("got %d native operations, want 4", len(receipts))
+		if len(receipts) != 5 || len(mediaDigests) != 2 || len(admitted) != 7 {
+			t.Fatalf("got %d text and %d structured native operations (%d total)", len(receipts), len(mediaDigests), len(admitted))
 		}
 		return
 	}
@@ -570,10 +615,14 @@ func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool
 		if !normal && index == 3 {
 			final["blocks"] = []fixtureJSON{{"type": "image"}}
 		}
+		state, outcome := "completed", "success"
+		if strict && index == 5 {
+			state, outcome = "interrupted", "cancellation"
+		}
 		items = append(items,
 			item("orca:dispatch-"+id, seq+1, "turn-"+id, fixtureJSON{"kind": "message", "role": "user", "blocks": []fixtureJSON{{"type": "text", "text": "input"}}}),
 			item("turn-"+id, seq+2, "", fixtureJSON{"kind": "turn", "turnId": "turn-" + id,
-				"userItemId": "provider-" + id, "state": "completed", "outcome": "success"}),
+				"userItemId": "provider-" + id, "state": state, "outcome": outcome}),
 			item("final-"+id, seq+3, "turn-"+id, final))
 		digest := id
 		if mediaDigests[id] != "" {
@@ -596,6 +645,14 @@ func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool
 		page["hasOlder"], page["hasNewer"] = false, true
 	}
 	return fixtureJSON{"ok": true, "page": page}
+}
+
+func syntheticSendFingerprint(fields fixtureJSON) string {
+	var body bytes.Buffer
+	encoder := json.NewEncoder(&body)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(fixtureJSON{"fields": fields, "method": "agentSession.send", "sessionId": "chat"})
+	return fmt.Sprintf("%x", sha256.Sum256(bytes.TrimSpace(body.Bytes())))
 }
 
 func syntheticBudgetPage(params fixtureJSON) fixtureJSON {

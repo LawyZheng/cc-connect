@@ -19,7 +19,8 @@ const sha256 = value => createHash("sha256").update(value).digest("hex");
 const canonical = value => value === null || typeof value !== "object" ? JSON.stringify(value) :
   Array.isArray(value) ? "[" + value.map(canonical).join(",") + "]" :
   "{" + Object.keys(value).sort().map(k => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
-const fingerprint = (sessionId, body) => sha256(canonical({ fields: { body }, method: "agentSession.send", sessionId }));
+const mediaDelivery = "queue-if-active";
+const fingerprint = (sessionId, fields) => sha256(canonical({ fields, method: "agentSession.send", sessionId }));
 
 async function prepareMedia(call, op) {
   requireProof(Array.isArray(op.media) && op.media.length > 0 && op.media.length <= 4 &&
@@ -64,10 +65,11 @@ async function prepareMedia(call, op) {
   requireProof(tail?.ok && p?.sessionId === op.Chat && present(p.epoch) && integer(p.fence));
   const operationId = Date.now() + "-" + randomUUID().replaceAll("-", "");
   const body = { kind: "message", role: "user", blocks };
-  const digest = fingerprint(op.Chat, body);
+  const digest = fingerprint(op.Chat, { body });
+  const commandFingerprint = fingerprint(op.Chat, { body, delivery: mediaDelivery });
   return { status: "prepared", admission: {
     v: 1, kind: "chat", requestId: op.id, orcaSessionId: op.Chat, delivery: "admitted_submitted", body,
-    chat: { sessionId: op.Chat, operationId, fingerprint: digest, commandFingerprint: digest, epoch: p.epoch, fence: p.fence }
+    chat: { sessionId: op.Chat, operationId, fingerprint: digest, commandFingerprint, epoch: p.epoch, fence: p.fence }
   } };
 }
 
@@ -169,7 +171,8 @@ async function prove(call, receipt, deadline, structured = false) {
   const own = await ownedTurn(call, receipt, deadline, structured);
   if (!own || (structured && own.t.body.state === "running")) return { status: "pending" };
   const { items, s, t } = own;
-  if (structured && t.body.state === "completed" && t.body.outcome !== "success") {
+  if (structured && (t.body.state === "interrupted" ||
+    (t.body.state === "completed" && t.body.outcome !== "success"))) {
     return { status: "held", reason: "turn_unproven" };
   }
   requireProof(t.body.state === "completed" && t.body.outcome === "success");
@@ -214,9 +217,12 @@ async function run(op, client) {
     const { chat } = admission(op.admission, op);
     const { body } = op.admission;
     requireProof(/^\d{13}-[a-f0-9]{32}$/.test(chat.operationId) &&
-      fingerprint(op.Chat, body) === chat.commandFingerprint && chat.fingerprint === chat.commandFingerprint);
+      fingerprint(op.Chat, { body }) === chat.fingerprint &&
+      fingerprint(op.Chat, { body, delivery: mediaDelivery }) === chat.commandFingerprint);
+    // A previously held final does not mean its execution stopped. Never
+    // steer a new structured request into a different active native turn.
     await call("agentSession.send", { envelope: { sessionId: op.Chat, clientOperationId: chat.operationId,
-      expectedRuntimeFence: chat.fence, payloadFingerprint: chat.commandFingerprint }, body });
+      expectedRuntimeFence: chat.fence, payloadFingerprint: chat.commandFingerprint }, body, delivery: mediaDelivery });
     return { status: "attempted" };
   }
   if (op.action === "send") {
@@ -258,9 +264,9 @@ async function run(op, client) {
     try {
       return await prove(call, receipt, deadline, true);
     } catch (error) {
-      // A lost write response cannot prove the structured send was rejected.
-      // Hold ambiguous operations until exact journal reconciliation.
-      if (error instanceof ProofRejection && error.reason === "history_reset") {
+      // Discard only the undeliverable final. The native request may still
+      // run. Missing evidence and RPC failures still reconcile read-only.
+      if (error instanceof ProofRejection) {
         return { status: "held", reason: error.reason };
       }
       throw error;
