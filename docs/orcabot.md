@@ -4,7 +4,15 @@
 
 Configure `agent.type = "orcabot"` with `orca_profile`, `bot_id` and `chat_id`. Configure the platform separately. The standard Engine session attaches to the configured independent Bot's own Home and retains the caller's reply route. Multiple local sessions can attach to that Home, with independent result streams and serialized Orca requests. Creating or clearing a CC-Connect session does not reset the Bot's Home.
 
-This mode supports bounded plain text and proved final replies. Media and a strict shared Slack channel policy are not yet available in this mode. For Slack use a private app with event subscriptions and access restricted to the deployment's audience. Ordinary transport acknowledgement and dedupe are managed by the platform and Engine. Within a running CC-Connect process an uncertain Orca send reconciles only the same request ID; a next request waits for unresolved work before sending. The normal adapter does not recover its own in-memory request after a process restart. Do not resend a prompt blindly after losing local state.
+This mode supports bounded plain text and proved final replies. Media transfer is not available yet. Ordinary transport acknowledgement and dedupe are managed by the platform and Engine. Within a running CC-Connect process an uncertain Orca send reconciles only the same request ID; a next request waits for unresolved work before sending. The normal adapter does not recover its own in-memory request after a process restart. Do not resend a prompt blindly after losing local state.
+
+### Strict Slack DMs and channel mentions
+
+In the **Slack platform** options set all four exact IDs `strict_app`, `strict_team`, `strict_owner` and `strict_dm`. To enable channels, set both `mention_channels` and `mention_senders` as lists of exact IDs. Slack's existing `allow_from` also applies and must include any intended senders. Configure the app for Socket Mode and subscribe to `message.im` and `app_mention`, with the corresponding history, mention and posting scopes. Add the app to each enabled channel. Legacy agent-side owner-DM settings cannot be combined with this policy.
+
+An authorized channel message must explicitly mention this app, including every follow-up. A top-level mention receives its reply in that message's thread; a threaded mention uses the original thread root. Text replies use literal Slack text in channels, without mention expansion or unfurls. Owner top-level DMs and DM threads retain their original routes; the owner can send text commands `/stop` and `/cancel` in the bound DM. File-bearing events are refused as a whole while media support is pending. The adapter rejects pre-start messages and messages older than the one-minute dedupe window. ACK precedes Engine dispatch and does not confirm that Orca started a turn.
+
+The independent Bot's Home is shared by these surfaces. Responses may draw on its previous conversations and use its configured resources. Choose history, tools and credentials appropriate for everyone who can see the enabled Slack channels, including readers who cannot invoke the Bot. Channel sender identity supplies context and does not change Orca tool permissions.
 
 The Bot owns its tools and memory. Configure only resources safe for all enabled audiences. Orca handles permission prompts. Local session closure leaves the Orca service running. An interrupt asks Orca to cancel only when the adapter can prove which running turn belongs to the requesting session.
 
@@ -18,7 +26,7 @@ Install Orca at `/Applications/Orca.app` and keep its runtime reachable by the s
 
 ## Delivery and recovery
 
-The backend admits plain text from the configured owner DM, including threads. Slack commands, other principals, channel input, edited messages and files are rejected. Coworker and channel activation requires evidence that the Bot tools and memory are isolated for the selected domain. Treat those paths as unavailable until qualified.
+Legacy mode admits plain text from the configured owner DM, including threads. Slack commands, other principals, channel input, edited messages and files are rejected. Use standard Agent mode with the strict Slack policy above for configured channel mentions.
 
 The private per-project state directory stores intake, request IDs, proof, destinations and outbound receipts. Requests are tied to the canonical local profile directory identity. Restoring a different profile leaves old requests inactive until their original binding is restored. Keep state on local storage with directory mode 0700 and file mode 0600. Forwarding uses only a uniquely attributable completed successful turn. Output over 3000 bytes, unsupported final blocks and incomplete journal proof are held, and subsequent messages can still proceed. The installed API currently requires evidence across a stable chat window through its oldest visible items. When proof cannot be collected within 12 pages, 4 MiB of retained evidence or the proof time budget, even a short answer is held. Long-lived Home chats can reach this limit. The historical and fabricated latest-assistant paths are unsuitable for reply selection.
 

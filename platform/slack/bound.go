@@ -79,11 +79,21 @@ func (p *Platform) DeliverBound(ctx context.Context, origin core.BoundOrigin, te
 }
 
 func (p *Platform) postText(ctx context.Context, rc replyContext, text string, bound bool) (string, string, error) {
-	opts := []slackapi.MsgOption{slackapi.MsgOptionText(core.MarkdownToSlackMrkdwn(text), false)}
+	if !bound && !p.verifiedReply(rc) {
+		return "", "", errors.New("slack: reply destination not authorized")
+	}
+	shared := rc.origin.Kind == "app_mention"
+	var opts []slackapi.MsgOption
+	if shared {
+		opts = []slackapi.MsgOption{slackapi.MsgOptionText(literalSlackText.Replace(text), false),
+			slackapi.MsgOptionDisableMarkdown(), slackapi.MsgOptionParse(false)}
+	} else {
+		opts = []slackapi.MsgOption{slackapi.MsgOptionText(core.MarkdownToSlackMrkdwn(text), false)}
+	}
 	if rc.timestamp != "" {
 		opts = append(opts, slackapi.MsgOptionPostMessageParameters(slackapi.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
 	}
-	if bound {
+	if bound || shared {
 		opts = append(opts, slackapi.MsgOptionDisableLinkUnfurl(), slackapi.MsgOptionDisableMediaUnfurl())
 	}
 	return p.client.PostMessageContext(ctx, rc.channel, opts...)

@@ -26,8 +26,9 @@ func init() {
 
 type replyContext struct {
 	channel   string
-	timestamp string // thread_ts for threading replies
-	msgTS     string // ts of the message that triggered this turn (reaction target)
+	timestamp string           // thread_ts for threading replies
+	msgTS     string           // ts of the message that triggered this turn (reaction target)
+	origin    core.BoundOrigin // set only by authenticated strict policy intake
 }
 
 // reactionTS returns the timestamp reactions should target: the triggering
@@ -51,6 +52,9 @@ type Platform struct {
 	socket           *socketmode.Client
 	handler          core.MessageHandler
 	boundIngress     core.BoundIngress
+	mentions         *mentionPolicy
+	mentionBot       string
+	mentionDedupe    core.MessageDedup
 	cancel           context.CancelFunc
 	channelNameCache map[string]string
 	channelCacheMu   sync.RWMutex
@@ -66,6 +70,10 @@ func New(opts map[string]any) (core.Platform, error) {
 	if botToken == "" || appToken == "" {
 		return nil, fmt.Errorf("slack: bot_token and app_token are required")
 	}
+	mentions, err := parseMentionPolicy(opts)
+	if err != nil {
+		return nil, err
+	}
 	scope := normalizeSessionScope(opts["session_scope"], shareSessionInChannel)
 	if scope == "thread" {
 		slog.Warn("slack: session_scope=thread gives each Slack thread its own session; " +
@@ -76,6 +84,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		botToken:         botToken,
 		appToken:         appToken,
 		allowFrom:        allowFrom,
+		mentions:         mentions,
 		sessionScope:     scope,
 		channelNameCache: make(map[string]string),
 	}, nil
@@ -147,6 +156,14 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 		slack.OptionAppLevelToken(p.appToken),
 		apiEndpointOption(),
 	)
+	if p.mentions != nil {
+		if p.boundIngress != nil {
+			return fmt.Errorf("slack: strict platform policy cannot be combined with legacy bound ingress")
+		}
+		if err := p.verifyMentionBot(context.Background()); err != nil {
+			return err
+		}
+	}
 	p.socket = socketmode.New(p.client)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -176,6 +193,10 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 func (p *Platform) handleEvent(evt socketmode.Event) {
 	if p.boundIngress != nil {
 		p.handleBoundEvent(evt)
+		return
+	}
+	if p.mentions != nil {
+		p.handleStrictEvent(evt)
 		return
 	}
 
@@ -504,6 +525,9 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 	if !ok {
 		return fmt.Errorf("slack: SendImage: invalid reply context type %T", rctx)
 	}
+	if !p.verifiedReply(rc) {
+		return fmt.Errorf("slack: image destination not authorized")
+	}
 
 	name := img.FileName
 	if name == "" {
@@ -528,6 +552,9 @@ var _ core.ObserverTarget = (*Platform)(nil)
 
 // SendObservation implements core.ObserverTarget for terminal session observation.
 func (p *Platform) SendObservation(ctx context.Context, channelID, text string) error {
+	if p.mentions != nil {
+		return fmt.Errorf("slack: strict mode requires an authenticated reply context")
+	}
 	_, _, err := p.client.PostMessageContext(ctx, channelID,
 		slack.MsgOptionText(text, false),
 		slack.MsgOptionDisableLinkUnfurl(),
@@ -544,6 +571,9 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("slack: SendFile: invalid reply context type %T", rctx)
+	}
+	if !p.verifiedReply(rc) {
+		return fmt.Errorf("slack: file destination not authorized")
 	}
 
 	name := file.FileName
