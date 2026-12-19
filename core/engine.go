@@ -5528,7 +5528,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
 			}
-			if fullResponse == "" {
+			imageOnly := len(event.Images) != 0 && strings.TrimSpace(fullResponse) == ""
+			if fullResponse == "" && !imageOnly {
 				fullResponse = e.i18n.T(MsgEmptyResponse)
 			}
 
@@ -5654,8 +5655,29 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			replyStart := time.Now()
 
+			if len(event.Images) != 0 {
+				sender, supported := p.(ImageSender)
+				delivered := supported
+				if supported {
+					for _, img := range event.Images {
+						if err := sender.SendImage(e.ctx, replyCtx, img); err != nil {
+							delivered = false
+						}
+					}
+				}
+				if !delivered {
+					slog.Warn("final image delivery incomplete", "platform", p.Name())
+					e.reply(p, replyCtx, e.i18n.T(MsgOutputImageDeliveryFailed))
+				}
+			}
+
 			// --- StreamingCard path ---
-			if streamCard != nil && !streamCard.Failed() {
+			if imageOnly {
+				sp.discard()
+				if streamCard != nil && !streamCard.Failed() {
+					_ = streamCard.Finalize(e.ctx, "")
+				}
+			} else if streamCard != nil && !streamCard.Failed() {
 				sp.finish("", "") // cleanup preview (should be no-op if card was active)
 				// Silent reply: never render the NO_REPLY marker into the card.
 				// cardAnswerText holds only the text streamed BEFORE the marker
@@ -5806,7 +5828,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// TTS: async voice reply if enabled (skipped for silent replies)
-			if !isSilent && e.tts != nil && e.tts.Enabled && e.tts.TTS != nil {
+			if !isSilent && !imageOnly && e.tts != nil && e.tts.Enabled && e.tts.TTS != nil {
 				state.mu.Lock()
 				fromVoice := state.fromVoice
 				state.mu.Unlock()

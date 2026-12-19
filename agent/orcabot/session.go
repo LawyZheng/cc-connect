@@ -191,6 +191,7 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 		turn.request = prepared
 		// Record the read-only recovery state before issuing the only send.
 		turn.request.Action = "final"
+		turn.request.InlineImages = true
 	}
 	a.mu.Lock()
 	a.pending = turn
@@ -208,7 +209,7 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 		return context.Canceled
 	}
 	select {
-	case s.events <- core.Event{Type: core.EventResult, Done: true, Content: final.Text, SessionID: s.CurrentSessionID()}:
+	case s.events <- core.Event{Type: core.EventResult, Done: true, Content: final.Text, Images: eventImages(final.Images), SessionID: s.CurrentSessionID()}:
 		return nil
 	default:
 		return errors.New("orcabot: previous result was not consumed")
@@ -230,7 +231,7 @@ func (a *sessionAgent) settle(ctx context.Context, turn *sessionTurn) (helperRes
 			a.mu.Unlock()
 			return r, true
 		case op.Action == "send" && err == nil && r.Status == "accepted":
-			turn.request = operation{Action: "final", ID: op.ID, Admission: r.Admission}
+			turn.request = operation{Action: "final", ID: op.ID, Admission: r.Admission, InlineImages: true}
 			a.mu.Unlock()
 			continue
 		case op.Action == "send":

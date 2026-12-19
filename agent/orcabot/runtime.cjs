@@ -167,7 +167,22 @@ async function ownedTurn(call, receipt, deadline, structured = false) {
   return { items: p.items, s, t };
 }
 
-async function prove(call, receipt, deadline, structured = false) {
+const maxInlineImage = 256 << 10;
+
+function finalImage(block) {
+  if (block.type !== "image-ref" || block.path !== undefined || typeof block.url !== "string" ||
+    block.url.length > Math.ceil(maxInlineImage / 3) * 4 + 32) return null;
+  const match = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/]+={0,2})$/.exec(block.url);
+  if (!match) return null;
+  const bytes = Buffer.from(match[2], "base64");
+  if (bytes.length > maxInlineImage || bytes.toString("base64") !== match[2] ||
+    block.url !== "data:" + match[1] + ";base64," + match[2]) return null;
+  const signature = match[1] === "image/png" ? "89504e470d0a1a0a" : "ffd8ff";
+  if (!bytes.toString("hex", 0, signature.length / 2).startsWith(signature)) return null;
+  return { mimeType: match[1], data: match[2] };
+}
+
+async function prove(call, receipt, deadline, structured = false, inlineImages = false) {
   const own = await ownedTurn(call, receipt, deadline, structured);
   if (!own || (structured && own.t.body.state === "running")) return { status: "pending" };
   const { items, s, t } = own;
@@ -178,13 +193,24 @@ async function prove(call, receipt, deadline, structured = false) {
   requireProof(t.body.state === "completed" && t.body.outcome === "success");
   const scoped = items.filter(i => i.turnScope?.turnItemId === t.itemId);
   const messages = scoped.filter(i => i.body?.kind === "message" && i.body.role === "assistant");
-  if (!(messages.length === 1 && messages[0].body.blocks?.length > 0 &&
-    messages[0].body.blocks.every(b => b.type === "text" && present(b.text) && !b.truncated && !b.preview))) {
+  if (messages.length !== 1 || !messages[0].body.blocks?.length) {
     return { status: "held", reason: "invalid_evidence" };
   }
-  const text = messages[0].body.blocks.map(b => b.text).join("\n");
+  const parts = [], images = [];
+  for (const block of messages[0].body.blocks) {
+    if (block.truncated || block.preview || block.shortened) return { status: "held", reason: "invalid_evidence" };
+    if (block.type === "text" && present(block.text)) {
+      parts.push(block.text);
+      continue;
+    }
+    const image = inlineImages && finalImage(block);
+    if (!image) return { status: "held", reason: "invalid_evidence" };
+    if (images.length >= 2) return { status: "held", reason: "output_limit" };
+    images.push(image);
+  }
+  const text = parts.join("\n");
   if (Buffer.byteLength(text) > 3000) return { status: "held", reason: "output_limit" };
-  return { status: "proved", text, proof: { fence: s.fence, providerItemId: s.providerItemId,
+  return { status: "proved", text, ...(images.length ? { images } : {}), proof: { fence: s.fence, providerItemId: s.providerItemId,
     handoverOperation: s.clientMessageId, acceptedSequence: s.acceptedSequence,
     turn: t.itemId, final: messages[0].itemId } };
 }
@@ -262,7 +288,7 @@ async function run(op, client) {
   requireProof(op.action === "final");
   if (op.structured) {
     try {
-      return await prove(call, receipt, deadline, true);
+      return await prove(call, receipt, deadline, true, op.inlineImages === true);
     } catch (error) {
       // Discard only the undeliverable final. The native request may still
       // run. Missing evidence and RPC failures still reconcile read-only.
@@ -293,7 +319,7 @@ async function run(op, client) {
   }
   requireProof(wait.status === "done" && wait.turn === "own" && wait.outcome === "success");
   try {
-    return await prove(call, receipt, deadline);
+    return await prove(call, receipt, deadline, false, op.inlineImages === true);
   } catch (error) {
     // An authenticated history envelope can carry a terminal journal rejection.
     // An RPC exception or failure envelope still leaves reconciliation pending.

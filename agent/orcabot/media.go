@@ -20,6 +20,45 @@ import (
 
 const maxMediaBytes = 2 << 20
 
+type outputImage struct {
+	MimeType string `json:"mimeType"`
+	Data     []byte `json:"data"`
+}
+
+func validOutputImages(images []outputImage) bool {
+	if len(images) > 2 {
+		return false
+	}
+	for _, img := range images {
+		if len(img.Data) > 256<<10 || (img.MimeType != "image/png" && img.MimeType != "image/jpeg") ||
+			http.DetectContentType(img.Data) != img.MimeType {
+			return false
+		}
+		info, _, err := image.DecodeConfig(bytes.NewReader(img.Data))
+		if err != nil || info.Width <= 0 || info.Height <= 0 || info.Width > 2048 || info.Height > 2048 {
+			return false
+		}
+		if _, _, err := image.Decode(bytes.NewReader(img.Data)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func eventImages(images []outputImage) []core.ImageAttachment {
+	var attachments []core.ImageAttachment
+	for i, img := range images {
+		ext := ".png"
+		if img.MimeType == "image/jpeg" {
+			ext = ".jpg"
+		}
+		attachments = append(attachments, core.ImageAttachment{
+			MimeType: img.MimeType, Data: img.Data, FileName: fmt.Sprintf("orca-image-%d%s", i+1, ext),
+		})
+	}
+	return attachments
+}
+
 type mediaFile struct {
 	Name   string `json:"name"`
 	Image  bool   `json:"image"`

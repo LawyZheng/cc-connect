@@ -20,14 +20,15 @@ const electron = "/Applications/Orca.app/Contents/MacOS/Orca"
 var helper string
 
 type operation struct {
-	Action     string          `json:"action"`
-	ID         string          `json:"id,omitempty"`
-	Text       string          `json:"text,omitempty"`
-	Handle     string          `json:"handle,omitempty"`
-	Replay     bool            `json:"replay,omitempty"`
-	Admission  json.RawMessage `json:"admission,omitempty"`
-	Media      []mediaFile     `json:"media,omitempty"`
-	Structured bool            `json:"structured,omitempty"`
+	Action       string          `json:"action"`
+	ID           string          `json:"id,omitempty"`
+	Text         string          `json:"text,omitempty"`
+	Handle       string          `json:"handle,omitempty"`
+	Replay       bool            `json:"replay,omitempty"`
+	Admission    json.RawMessage `json:"admission,omitempty"`
+	Media        []mediaFile     `json:"media,omitempty"`
+	Structured   bool            `json:"structured,omitempty"`
+	InlineImages bool            `json:"inlineImages,omitempty"`
 }
 
 type turnProof struct {
@@ -41,12 +42,16 @@ type helperResult struct {
 	Admission json.RawMessage `json:"admission,omitempty"`
 	Proof     turnProof       `json:"proof,omitempty"`
 	Reason    string          `json:"reason,omitempty"`
+	Images    []outputImage   `json:"images,omitempty"`
 }
 
-type boundedOutput struct{ bytes.Buffer }
+type boundedOutput struct {
+	bytes.Buffer
+	limit int
+}
 
 func (b *boundedOutput) Write(p []byte) (int, error) {
-	if len(p)+b.Len() > 32768 {
+	if len(p)+b.Len() > b.limit {
 		return 0, errors.New("helper output limit")
 	}
 	return b.Buffer.Write(p)
@@ -80,7 +85,10 @@ func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, e
 	}
 	cmd.WaitDelay = time.Second
 	cmd.Stdin = bytes.NewReader(frame)
-	var out boundedOutput
+	out := boundedOutput{limit: 32768}
+	if op.Action == "final" && op.InlineImages {
+		out.limit = 704 << 10
+	}
 	cmd.Stdout = &out
 	var result helperResult
 	if err := cmd.Run(); err != nil {
@@ -91,6 +99,14 @@ func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, e
 	}
 	if json.Unmarshal(out.Bytes(), &result) != nil || !validResult(op.Action, result) {
 		return helperResult{}, errors.New("orcabot: incompatible helper result")
+	}
+	if len(result.Images) != 0 {
+		if !op.InlineImages || op.Action != "final" || result.Status != "proved" {
+			return helperResult{}, errors.New("orcabot: unexpected image output")
+		}
+		if !validOutputImages(result.Images) {
+			return helperResult{Status: "held", Reason: "invalid_evidence"}, nil
+		}
 	}
 	return result, nil
 }
@@ -113,7 +129,7 @@ func validResult(action string, r helperResult) bool {
 		case "pending":
 			return true
 		case "proved":
-			return r.Text != "" && r.Proof.ProviderItemID != "" && r.Proof.HandoverOperation != "" &&
+			return (r.Text != "" || len(r.Images) != 0) && r.Proof.ProviderItemID != "" && r.Proof.HandoverOperation != "" &&
 				r.Proof.Turn != "" && r.Proof.Final != "" && r.Proof.Fence >= 0 && r.Proof.AcceptedSequence >= 0
 		case "held":
 			switch r.Reason {
