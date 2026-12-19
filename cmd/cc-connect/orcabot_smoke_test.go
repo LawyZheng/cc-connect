@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -61,6 +62,9 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 	handles := make(chan string, 16)
 	driftRetries := make(chan string, 4)
 	driftInjected := false
+	const document = "concealed file content"
+	mediaDigests := map[string]string{}
+	var uploaded []byte
 	fixtureErrors := make(chan string, 8)
 	var receipts = make(map[string]fixtureJSON)
 	var admitted []string
@@ -123,6 +127,37 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 						}
 					}
 					result = fixtureJSON{"status": "accepted", "receipt": receipt}
+				case "agentSessionAttachment.uploadStart":
+					if !strict || params["sessionId"] != "chat" || params["byteLength"] != float64(len(document)) {
+						fixtureErrors <- "unexpected attachment upload"
+					}
+					result = fixtureJSON{"uploadId": "fixture-upload"}
+				case "agentSessionAttachment.uploadAppend":
+					uploaded, _ = base64.StdEncoding.DecodeString(params["contentBase64"].(string))
+					if string(uploaded) != document {
+						fixtureErrors <- "native upload changed file bytes"
+					}
+					result = fixtureJSON{}
+				case "agentSessionAttachment.uploadCommit":
+					result = fixtureJSON{"name": "attachment-1.txt", "path": "/fixture/attachment-1.txt", "byteLength": len(uploaded)}
+				case "agentSession.send":
+					envelope := params["envelope"].(map[string]any)
+					id := envelope["clientOperationId"].(string)
+					body, _ := json.Marshal(params["body"])
+					if string(uploaded) != document || !strings.Contains(string(body), `attachment-1.txt`) {
+						fixtureErrors <- "structured send did not use committed content"
+					}
+					mu.Lock()
+					if _, duplicate := mediaDigests[id]; duplicate {
+						fixtureErrors <- "uncertain structured send was repeated"
+					}
+					mediaDigests[id] = envelope["payloadFingerprint"].(string)
+					admitted = append(admitted, id)
+					mu.Unlock()
+					mutations <- id
+					// Lose the answer after native recording. Recovery must
+					// prove this operation entirely through history reads.
+					return
 				case "agent.wait":
 					if strict && params["requestId"] == admitted[0] && !releaseFirst.Load() {
 						result = fixtureJSON{"requestId": params["requestId"], "orcaSessionId": "chat", "status": "timed_out"}
@@ -144,7 +179,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 							"submissions": []fixtureJSON{}, "removedItemIds": []string{},
 						}}
 					case len(admitted) >= 7:
-						result = syntheticJournal(admitted[6:], params, normal, strict)
+						result = syntheticJournal(admitted[6:], params, normal, strict, mediaDigests)
 						if len(admitted) == 7 && params["direction"] == "before" && !driftInjected {
 							page := result.(fixtureJSON)["page"].(fixtureJSON)
 							cursor := page["liveCursor"].(fixtureJSON)
@@ -153,7 +188,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 							driftInjected = true
 						}
 					default:
-						result = syntheticJournal(admitted, params, normal, strict)
+						result = syntheticJournal(admitted, params, normal, strict, mediaDigests)
 					}
 					if len(admitted) >= 7 {
 						page := result.(fixtureJSON)["page"].(fixtureJSON)
@@ -179,6 +214,24 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 	serve := http.NewServeMux()
 	serve.HandleFunc("/auth.test", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "team_id": "TTEST", "user_id": "UBOT", "bot_id": "BTEST"})
+	})
+	var mediaTS atomic.Value
+	serve.HandleFunc("/files.info", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("file") != "FMEDIA" {
+			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": false, "error": "file_not_found"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "file": fixtureJSON{
+			"id": "FMEDIA", "name": "file.txt", "mimetype": "text/plain", "size": len(document),
+			"mode": "hosted", "user": "UMEMBER", "url_private": "http://" + r.Host + "/files-pri/document",
+			"shares": fixtureJSON{"public": fixtureJSON{"CFIRST": []fixtureJSON{{"ts": mediaTS.Load()}}}},
+		}})
+	})
+	serve.HandleFunc("/files-pri/document", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer xoxb-fixture" {
+			fixtureErrors <- "missing authorized file request"
+		}
+		_, _ = w.Write([]byte(document))
 	})
 	serve.HandleFunc("/apps.connections.open", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "url": "ws://" + r.Host + "/socket"})
@@ -346,6 +399,15 @@ app_token = "xapp-fixture"
 				t.Fatal("strict normal mode issued a legacy report grant")
 			}
 		}
+		mediaTS.Store(ts(11))
+		file := mention("CFIRST", "UMEMBER", 11, ts(3))
+		file["text"] = "<@UBOT>"
+		file["files"] = []fixtureJSON{{"id": "FMEDIA"}}
+		sendEvent(socket, "MediaFile", "TTEST", file)
+		_ = smokeReceive(t, ctx, mutations)
+		if got := smokeReceive(t, ctx, posted); got != "CFIRST|"+ts(3)+"|4" {
+			t.Fatalf("structured result went to %q", got)
+		}
 		select {
 		case err := <-fixtureErrors:
 			t.Fatal(err)
@@ -353,7 +415,7 @@ app_token = "xapp-fixture"
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(receipts) != 4 {
+		if len(receipts) != 4 || len(mediaDigests) != 1 {
 			t.Fatalf("got %d native operations, want 4", len(receipts))
 		}
 		return
@@ -485,7 +547,7 @@ func smokeReceive[T any](t *testing.T, ctx context.Context, values <-chan T) T {
 	}
 }
 
-func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool) fixtureJSON {
+func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool, mediaDigests map[string]string) fixtureJSON {
 	item := func(id string, seq int, scope string, body fixtureJSON) fixtureJSON {
 		return fixtureJSON{"itemId": id, "sequence": seq, "revision": 1, "observedAt": 1, "turnScope": fixtureJSON{"kind": "turn", "turnItemId": scope}, "body": body}
 	}
@@ -513,8 +575,12 @@ func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool
 			item("turn-"+id, seq+2, "", fixtureJSON{"kind": "turn", "turnId": "turn-" + id,
 				"userItemId": "provider-" + id, "state": "completed", "outcome": "success"}),
 			item("final-"+id, seq+3, "turn-"+id, final))
+		digest := id
+		if mediaDigests[id] != "" {
+			digest = mediaDigests[id]
+		}
 		submissions = append(submissions, fixtureJSON{"clientMessageId": "dispatch-" + id, "queuedMessageId": id,
-			"payloadFingerprint": id, "dispatchState": "accepted", "handoverRecorded": true, "acceptedSequence": seq + 1,
+			"payloadFingerprint": digest, "dispatchState": "accepted", "handoverRecorded": true, "acceptedSequence": seq + 1,
 			"handedOverAt": 100, "submittedAt": 99, "fence": 4, "providerItemId": "provider-" + id})
 		seq += 3
 	}

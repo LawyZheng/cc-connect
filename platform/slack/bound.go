@@ -21,14 +21,19 @@ func (p *Platform) SetBoundIngress(ingress core.BoundIngress) {
 }
 
 func boundInput(data slackevents.EventsAPIEvent) (core.BoundOrigin, string, bool) {
+	return messageInput(data, false)
+}
+
+func messageInput(data slackevents.EventsAPIEvent, allowFiles bool) (core.BoundOrigin, string, bool) {
 	cb, ok := data.Data.(*slackevents.EventsAPICallbackEvent)
 	if data.Type != slackevents.CallbackEvent || !ok || !boundEventID.MatchString(cb.EventID) {
 		return core.BoundOrigin{}, "", false
 	}
 	ev, ok := data.InnerEvent.Data.(*slackevents.MessageEvent)
-	if !ok || ev.Type != "message" || ev.SubType != "" || ev.Edited != nil ||
-		ev.BotID != "" || ev.User == "" || ev.Channel == "" || ev.Upload ||
-		len(ev.Files) != 0 || len(ev.Attachments) != 0 || !boundTimestamp.MatchString(ev.TimeStamp) ||
+	if !ok || ev.Type != "message" ||
+		(ev.SubType != "" && !(allowFiles && ev.SubType == "file_share" && len(ev.Files) != 0)) || ev.Edited != nil ||
+		ev.BotID != "" || ev.User == "" || ev.Channel == "" || (ev.Upload && !(allowFiles && len(ev.Files) != 0)) ||
+		(!allowFiles && len(ev.Files) != 0) || len(ev.Attachments) != 0 || !boundTimestamp.MatchString(ev.TimeStamp) ||
 		(ev.ThreadTimeStamp != "" && (!boundTimestamp.MatchString(ev.ThreadTimeStamp) || ev.ThreadTimeStamp > ev.TimeStamp)) ||
 		(ev.UserTeam != "" && ev.UserTeam != cb.TeamID) || (ev.SourceTeam != "" && ev.SourceTeam != cb.TeamID) {
 		return core.BoundOrigin{}, "", false
