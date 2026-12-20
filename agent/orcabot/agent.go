@@ -50,18 +50,19 @@ type report struct{ Text, Stage, Receipt, TextHash string }
 
 type Agent struct {
 	binding
-	profile, dir string
-	reports      bool
-	call         func(context.Context, operation) (helperResult, error)
-	post         core.BoundPlatform
-	ctx          context.Context
-	cancel       context.CancelFunc
-	lock         *os.File
-	mu           sync.Mutex
-	rows         map[string]record
-	wake         chan struct{}
-	wg           sync.WaitGroup
-	faulted      bool
+	profile, dir    string
+	exportWorkspace string
+	reports         bool
+	call            func(context.Context, operation) (helperResult, error)
+	post            core.BoundPlatform
+	ctx             context.Context
+	cancel          context.CancelFunc
+	lock            *os.File
+	mu              sync.Mutex
+	rows            map[string]record
+	wake            chan struct{}
+	wg              sync.WaitGroup
+	faulted         bool
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -72,11 +73,15 @@ func New(opts map[string]any) (core.Agent, error) {
 		profile: get("orca_profile"), wake: make(chan struct{}, 1),
 		rows: make(map[string]record),
 	}
+	a.exportWorkspace = get("export_workspace")
 	a.reports, _ = opts["owner_reports"].(bool)
 	legacy := a.App != "" || a.Team != "" || a.Owner != "" || a.Channel != "" || a.reports
 	if a.Bot == "" || a.Chat == "" || !filepath.IsAbs(a.profile) ||
 		(legacy && (project == "" || dataDir == "" || a.App == "" || a.Team == "" || a.Owner == "" || !strings.HasPrefix(a.Channel, "D"))) {
 		return nil, errors.New("orcabot: Bot/chat IDs and an absolute local profile are required; legacy mode also requires the full owner DM binding")
+	}
+	if a.exportWorkspace != "" && (legacy || !strings.HasPrefix(a.exportWorkspace, "folder:")) {
+		return nil, errors.New("orcabot: workspace export requires standard Agent mode and a Bot folder ID")
 	}
 	canonical, err := filepath.EvalSymlinks(a.profile)
 	if err != nil {

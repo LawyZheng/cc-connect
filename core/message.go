@@ -291,6 +291,7 @@ type Event struct {
 	RequestID                string         // unique request ID for EventPermissionRequest
 	Questions                []UserQuestion // populated when ToolName == "AskUserQuestion"
 	Images                   []ImageAttachment
+	Files                    []FileAttachment
 	Done                     bool
 	Error                    error
 	InputTokens              int // token usage from agent result events

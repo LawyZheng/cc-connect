@@ -179,6 +179,18 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 		}
 	}
 	turn := &sessionTurn{owner: s, request: operation{Action: "send", ID: uuid.NewString(), Text: prompt}}
+	if a.backend.exportWorkspace != "" {
+		prep := operation{Action: "export_prepare", ID: turn.request.ID}
+		result, err := a.backend.call(turnCtx, prep)
+		if err != nil || result.Status != "export_ready" {
+			return errors.New("orcabot: workspace export could not be prepared")
+		}
+		turn.request.ExportIdentity = result.ExportIdentity
+		turn.request.Text += "\n\nIf this request calls for a text file, create it in the workspace root with your write_file tool, using only the filename cc-output-" + turn.request.ID + ".txt."
+		if len(turn.request.Text) > maxText {
+			return errors.New("orcabot: prompt exceeds the workspace export limit")
+		}
+	}
 	var prepared operation
 	if len(media) != 0 {
 		prepared = turn.request
@@ -187,7 +199,7 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 		if err != nil || result.Status != "prepared" {
 			return errors.New("orcabot: attachment upload could not be prepared")
 		}
-		prepared = operation{Action: "media_send", ID: prepared.ID, Admission: result.Admission, Structured: true}
+		prepared = operation{Action: "media_send", ID: prepared.ID, Admission: result.Admission, Structured: true, ExportIdentity: prepared.ExportIdentity}
 		turn.request = prepared
 		// Record the read-only recovery state before issuing the only send.
 		turn.request.Action = "final"
@@ -208,8 +220,12 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 	if !s.Alive() || s.closed {
 		return context.Canceled
 	}
+	var outputFiles []core.FileAttachment
+	if len(final.File) != 0 {
+		outputFiles = []core.FileAttachment{{FileName: "orca-output.txt", MimeType: "text/plain", Data: final.File}}
+	}
 	select {
-	case s.events <- core.Event{Type: core.EventResult, Done: true, Content: final.Text, Images: eventImages(final.Images), SessionID: s.CurrentSessionID()}:
+	case s.events <- core.Event{Type: core.EventResult, Files: outputFiles, Done: true, Content: final.Text, Images: eventImages(final.Images), SessionID: s.CurrentSessionID()}:
 		return nil
 	default:
 		return errors.New("orcabot: previous result was not consumed")
@@ -231,7 +247,7 @@ func (a *sessionAgent) settle(ctx context.Context, turn *sessionTurn) (helperRes
 			a.mu.Unlock()
 			return r, true
 		case op.Action == "send" && err == nil && r.Status == "accepted":
-			turn.request = operation{Action: "final", ID: op.ID, Admission: r.Admission, InlineImages: true}
+			turn.request = operation{Action: "final", ID: op.ID, Admission: r.Admission, InlineImages: true, ExportIdentity: op.ExportIdentity}
 			a.mu.Unlock()
 			continue
 		case op.Action == "send":
