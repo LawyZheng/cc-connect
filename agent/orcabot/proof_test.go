@@ -41,6 +41,54 @@ const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
 }[method]})});
 (async () => {
   a.equal((await run(op, fake(page))).text, "bound");
+  const fs = require("node:fs"), os = require("node:os");
+  const dir = fs.realpathSync(fs.mkdtempSync(os.tmpdir() + "/cc-orca-export-"));
+  const leaf = "cc-output-" + id + ".txt", name = dir + "/" + leaf;
+  try {
+    const evidence = structuredClone(page);
+    const extra = { ...evidence.items[2], sequence:3, itemId:"write",
+      body:{kind:"tool-call", name:"write_file", state:"completed", input:{file_path:name,content:"export bytes"}} };
+    evidence.items[2].sequence = 4;
+    evidence.items.splice(2,0,extra);
+    evidence.liveCursor.sequence = 4;
+    let reads = 0, bytes = Buffer.from("export bytes").toString("base64");
+    const workspace = "folder:fixture", originalCall = fake(evidence).call;
+    const fakeExport = {call:async (method, params) => {
+      if (method === "agent.show") return {ok:true,result:{places:[{kind:"chat",worktreeId:workspace}]}};
+      if (method === "worktree.show") return {ok:true,result:{botOwned:true,worktree:{id:workspace,path:dir}}};
+      if (method === "files.readChunk") {
+        a.equal(params.relativePath,leaf);
+        a.equal(params.worktree,workspace);
+        reads++;
+        return {ok:true,result:{eof:true,contentBase64:bytes}};
+      }
+      return originalCall(method);
+    }};
+    const prep = {...op, action:"export_prepare", ExportWorkspace:workspace};
+    const ready = await run(prep,fakeExport);
+    a.equal(ready.status,"export_ready");
+    const final = {...op, ExportWorkspace:workspace, exportIdentity:ready.exportIdentity};
+    fs.writeFileSync(name, "export bytes");
+    await a.rejects(run(prep,fakeExport));
+    a.equal((await run(final,fakeExport)).file,bytes);
+    extra.turnScope = {kind:"turn",turnItemId:"unrelated"};
+    a.equal((await run(final,fakeExport)).file,undefined);
+    a.equal(reads,1);
+    extra.turnScope.turnItemId = "turn";
+    extra.body.input.file_path = "/unrelated/" + leaf;
+    a.equal((await run(final,fakeExport)).status,"held");
+    a.equal(reads,1);
+    extra.body.input.file_path = name;
+    bytes = Buffer.from("wrong bytes!").toString("base64");
+    a.equal((await run(final,fakeExport)).status,"held");
+    fs.unlinkSync(name);
+    fs.symlinkSync("missing",name);
+    a.equal((await run(final,fakeExport)).status,"held");
+    a.equal(reads,2);
+  } finally {
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+
   const pixels = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kJyEAAAAASUVORK5CYII=";
   const imageBlock = {type:"image-ref", url:"data:image/png;base64,"+pixels};
   const withImage = structuredClone(page);

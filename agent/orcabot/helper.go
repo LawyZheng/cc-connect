@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const electron = "/Applications/Orca.app/Contents/MacOS/Orca"
@@ -20,15 +21,16 @@ const electron = "/Applications/Orca.app/Contents/MacOS/Orca"
 var helper string
 
 type operation struct {
-	Action       string          `json:"action"`
-	ID           string          `json:"id,omitempty"`
-	Text         string          `json:"text,omitempty"`
-	Handle       string          `json:"handle,omitempty"`
-	Replay       bool            `json:"replay,omitempty"`
-	Admission    json.RawMessage `json:"admission,omitempty"`
-	Media        []mediaFile     `json:"media,omitempty"`
-	Structured   bool            `json:"structured,omitempty"`
-	InlineImages bool            `json:"inlineImages,omitempty"`
+	Action         string          `json:"action"`
+	ID             string          `json:"id,omitempty"`
+	Text           string          `json:"text,omitempty"`
+	Handle         string          `json:"handle,omitempty"`
+	Replay         bool            `json:"replay,omitempty"`
+	Admission      json.RawMessage `json:"admission,omitempty"`
+	Media          []mediaFile     `json:"media,omitempty"`
+	Structured     bool            `json:"structured,omitempty"`
+	ExportIdentity string          `json:"exportIdentity,omitempty"`
+	InlineImages   bool            `json:"inlineImages,omitempty"`
 }
 
 type turnProof struct {
@@ -37,12 +39,14 @@ type turnProof struct {
 }
 
 type helperResult struct {
-	Status    string          `json:"status"`
-	Text      string          `json:"text,omitempty"`
-	Admission json.RawMessage `json:"admission,omitempty"`
-	Proof     turnProof       `json:"proof,omitempty"`
-	Reason    string          `json:"reason,omitempty"`
-	Images    []outputImage   `json:"images,omitempty"`
+	ExportIdentity string          `json:"exportIdentity,omitempty"`
+	File           []byte          `json:"file,omitempty"`
+	Status         string          `json:"status"`
+	Text           string          `json:"text,omitempty"`
+	Admission      json.RawMessage `json:"admission,omitempty"`
+	Proof          turnProof       `json:"proof,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
+	Images         []outputImage   `json:"images,omitempty"`
 }
 
 type boundedOutput struct {
@@ -68,8 +72,8 @@ func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, e
 	defer cancel()
 	frame, err := json.Marshal(struct {
 		operation
-		Profile, Bot, Chat string
-	}{op, a.profile, a.Bot, a.Chat})
+		Profile, Bot, Chat, ExportWorkspace string
+	}{op, a.profile, a.Bot, a.Chat, a.exportWorkspace})
 	if err != nil {
 		return helperResult{}, errors.New("orcabot: invalid helper request")
 	}
@@ -88,6 +92,9 @@ func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, e
 	out := boundedOutput{limit: 32768}
 	if op.Action == "final" && op.InlineImages {
 		out.limit = 704 << 10
+		if op.ExportIdentity != "" {
+			out.limit += 32 << 10
+		}
 	}
 	cmd.Stdout = &out
 	var result helperResult
@@ -99,6 +106,9 @@ func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, e
 	}
 	if json.Unmarshal(out.Bytes(), &result) != nil || !validResult(op.Action, result) {
 		return helperResult{}, errors.New("orcabot: incompatible helper result")
+	}
+	if len(result.File) != 0 && (op.Action != "final" || op.ExportIdentity == "" || result.Status != "proved" || len(result.File) > 16<<10 || !utf8.Valid(result.File) || bytes.Contains(result.File, []byte{0})) {
+		return helperResult{}, errors.New("orcabot: invalid output file")
 	}
 	if len(result.Images) != 0 {
 		if !op.InlineImages || op.Action != "final" || result.Status != "proved" {
@@ -120,6 +130,8 @@ func validResult(action string, r helperResult) bool {
 	case "send":
 		return (r.Status == "accepted" && len(r.Admission) > 0) ||
 			(r.Status == "held" && r.Reason == "send_refused")
+	case "export_prepare":
+		return r.Status == "export_ready" && r.ExportIdentity != ""
 	case "media_prepare":
 		return r.Status == "prepared" && len(r.Admission) > 0
 	case "media_send":
@@ -129,7 +141,7 @@ func validResult(action string, r helperResult) bool {
 		case "pending":
 			return true
 		case "proved":
-			return (r.Text != "" || len(r.Images) != 0) && r.Proof.ProviderItemID != "" && r.Proof.HandoverOperation != "" &&
+			return (r.Text != "" || len(r.Images) != 0 || len(r.File) != 0) && r.Proof.ProviderItemID != "" && r.Proof.HandoverOperation != "" &&
 				r.Proof.Turn != "" && r.Proof.Final != "" && r.Proof.Fence >= 0 && r.Proof.AcceptedSequence >= 0
 		case "held":
 			switch r.Reason {

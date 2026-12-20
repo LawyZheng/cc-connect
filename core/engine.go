@@ -5528,8 +5528,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
 			}
-			imageOnly := len(event.Images) != 0 && strings.TrimSpace(fullResponse) == ""
-			if fullResponse == "" && !imageOnly {
+			attachmentOnly := len(event.Images)+len(event.Files) != 0 && strings.TrimSpace(fullResponse) == ""
+			if fullResponse == "" && !attachmentOnly {
 				fullResponse = e.i18n.T(MsgEmptyResponse)
 			}
 
@@ -5671,8 +5671,24 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 			}
 
+			if len(event.Files) != 0 {
+				sender, supported := p.(FileSender)
+				delivered := supported
+				if supported {
+					for _, file := range event.Files {
+						if err := sender.SendFile(e.ctx, replyCtx, file); err != nil {
+							delivered = false
+						}
+					}
+				}
+				if !delivered {
+					slog.Warn("final file delivery incomplete", "platform", p.Name())
+					e.reply(p, replyCtx, e.i18n.T(MsgOutputFileDeliveryFailed))
+				}
+			}
+
 			// --- StreamingCard path ---
-			if imageOnly {
+			if attachmentOnly {
 				sp.discard()
 				if streamCard != nil && !streamCard.Failed() {
 					_ = streamCard.Finalize(e.ctx, "")
@@ -5828,7 +5844,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// TTS: async voice reply if enabled (skipped for silent replies)
-			if !isSilent && !imageOnly && e.tts != nil && e.tts.Enabled && e.tts.TTS != nil {
+			if !isSilent && !attachmentOnly && e.tts != nil && e.tts.Enabled && e.tts.TTS != nil {
 				state.mu.Lock()
 				fromVoice := state.fromVoice
 				state.mu.Unlock()

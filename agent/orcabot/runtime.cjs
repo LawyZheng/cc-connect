@@ -182,7 +182,44 @@ function finalImage(block) {
   return { mimeType: match[1], data: match[2] };
 }
 
-async function prove(call, receipt, deadline, structured = false, inlineImages = false) {
+const exportLeaf = id => "cc-output-" + id + ".txt";
+
+async function exportRoot(call, op) {
+  const app = await call("agent.show", { id: "orca_session_id:" + op.Chat });
+  requireProof(app?.places?.length === 1 && app.places[0].kind === "chat" &&
+    app.places[0].worktreeId === op.ExportWorkspace);
+  const w = await call("worktree.show", { worktree: op.ExportWorkspace, matchFolderWorkspaces: true });
+  const path = w?.worktree?.path;
+  requireProof(w?.botOwned === true && w.worktree.id === op.ExportWorkspace &&
+    typeof path === "string" && path.startsWith("/") && fs.realpathSync(path) === path);
+  const info = fs.statSync(path, { bigint: true });
+  requireProof(info.isDirectory());
+  return { path, identity: sha256(JSON.stringify([path, String(info.dev), String(info.ino)])) };
+}
+
+async function readExport(call, op, scoped, finalSequence) {
+  const leaf = exportLeaf(op.id);
+  const writes = scoped.filter(i => i.body?.kind === "tool-call" && i.body.name === "write_file" &&
+    typeof i.body.input?.file_path === "string" &&
+    (i.body.input.file_path === leaf || i.body.input.file_path.endsWith("/" + leaf)));
+  if (writes.length === 0) return null;
+  const workspace = await exportRoot(call, op);
+  const path = workspace.path + "/" + leaf;
+  requireProof(workspace.identity === op.exportIdentity && writes.length === 1 && writes[0].sequence < finalSequence);
+  const { state, input } = writes[0].body;
+  requireProof(state === "completed" && (input.file_path === path || input.file_path === leaf) &&
+    present(input.content) && !input.content.includes("\0") && Buffer.byteLength(input.content) <= (16 << 10));
+  const info = fs.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  requireProof(info?.isFile() && info.nlink === 1n && info.size === BigInt(Buffer.byteLength(input.content)));
+  const read = await call("files.readChunk", { worktree: op.ExportWorkspace, relativePath: leaf,
+    offset: 0, length: (16 << 10) + 1 });
+  requireProof(read?.eof === true && typeof read.contentBase64 === "string" && read.contentBase64.length <= 21848);
+  const bytes = Buffer.from(read.contentBase64, "base64");
+  requireProof(bytes.equals(Buffer.from(input.content)) && bytes.toString("base64") === read.contentBase64);
+  return read.contentBase64;
+}
+
+async function prove(call, receipt, deadline, structured = false, inlineImages = false, op = {}) {
   const own = await ownedTurn(call, receipt, deadline, structured);
   if (!own || (structured && own.t.body.state === "running")) return { status: "pending" };
   const { items, s, t } = own;
@@ -210,7 +247,8 @@ async function prove(call, receipt, deadline, structured = false, inlineImages =
   }
   const text = parts.join("\n");
   if (Buffer.byteLength(text) > 3000) return { status: "held", reason: "output_limit" };
-  return { status: "proved", text, ...(images.length ? { images } : {}), proof: { fence: s.fence, providerItemId: s.providerItemId,
+  const file = op.exportIdentity && await readExport(call, op, scoped, messages[0].sequence);
+  return { status: "proved", text, ...(file ? { file } : {}), ...(images.length ? { images } : {}), proof: { fence: s.fence, providerItemId: s.providerItemId,
     handoverOperation: s.clientMessageId, acceptedSequence: s.acceptedSequence,
     turn: t.itemId, final: messages[0].itemId } };
 }
@@ -238,6 +276,11 @@ async function run(op, client) {
     return { status: "ready" };
   }
   requireProof(/^[a-f0-9-]{36}$/.test(op.id));
+  if (op.action === "export_prepare") {
+    const workspace = await exportRoot(call, op);
+    requireProof(!fs.lstatSync(workspace.path + "/" + exportLeaf(op.id), { throwIfNoEntry: false }));
+    return { status: "export_ready", exportIdentity: workspace.identity };
+  }
   if (op.action === "media_prepare") return prepareMedia(call, op);
   if (op.action === "media_send") {
     const { chat } = admission(op.admission, op);
@@ -288,7 +331,7 @@ async function run(op, client) {
   requireProof(op.action === "final");
   if (op.structured) {
     try {
-      return await prove(call, receipt, deadline, true, op.inlineImages === true);
+      return await prove(call, receipt, deadline, true, op.inlineImages === true, op);
     } catch (error) {
       // Discard only the undeliverable final. The native request may still
       // run. Missing evidence and RPC failures still reconcile read-only.
@@ -319,7 +362,7 @@ async function run(op, client) {
   }
   requireProof(wait.status === "done" && wait.turn === "own" && wait.outcome === "success");
   try {
-    return await prove(call, receipt, deadline, false, op.inlineImages === true);
+    return await prove(call, receipt, deadline, false, op.inlineImages === true, op);
   } catch (error) {
     // An authenticated history envelope can carry a terminal journal rejection.
     // An RPC exception or failure envelope still leaves reconciliation pending.
