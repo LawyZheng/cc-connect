@@ -30,10 +30,10 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 		return nil, fmt.Errorf("slack: strict mode uses final replies")
 	}
 	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
+		slack.MsgOptionText(renderOutgoing(content, false, false).text, false),
 	}
 	if rc.timestamp != "" {
-		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
+		opts = append(opts, slack.MsgOptionTS(rc.timestamp))
 	}
 	_, ts, err := p.client.PostMessageContext(ctx, rc.channel, opts...)
 	if err != nil {
@@ -51,7 +51,7 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 		return fmt.Errorf("slack: invalid preview handle type %T", previewHandle)
 	}
 	_, _, _, err := p.client.UpdateMessageContext(ctx, h.channel, h.timestamp,
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
+		slack.MsgOptionText(renderOutgoing(content, false, false).text, false),
 	)
 	if err != nil {
 		return fmt.Errorf("slack: update preview: %w", err)
