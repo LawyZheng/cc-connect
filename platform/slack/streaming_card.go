@@ -43,6 +43,7 @@ type slackStreamingCard struct {
 	failed     bool
 	lastUpdate time.Time
 	lastSent   string
+	finalized  bool
 }
 
 // CreateStreamingCard prepares a lazy streaming card; the Slack message is not
@@ -63,28 +64,27 @@ func (p *Platform) CreateStreamingCard(ctx context.Context, rctx any) (core.Stre
 // postFresh posts a brand-new message — the lazy first post for an unseen
 // card, or the "too long for chat.update" overflow path used by Finalize.
 // Caller must hold c.mu.
-func (c *slackStreamingCard) postFresh(ctx context.Context, rendered string) (string, error) {
-	opts := []slack.MsgOption{slack.MsgOptionText(rendered, false)}
+func (c *slackStreamingCard) postFresh(ctx context.Context, payload outgoingPayload) (string, error) {
+	var opts []slack.MsgOption
 	if c.threadTS != "" {
-		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: c.threadTS}))
+		opts = append(opts, slack.MsgOptionTS(c.threadTS))
 	}
-	_, ts, err := c.client.PostMessageContext(ctx, c.channel, opts...)
+	_, ts, err := payload.post(ctx, c.client, c.channel, opts)
 	return ts, err
 }
 
 // render posts the card on first use, then edits it in place thereafter.
 // Caller must hold c.mu.
-func (c *slackStreamingCard) render(ctx context.Context, rendered string) error {
+func (c *slackStreamingCard) render(ctx context.Context, payload outgoingPayload) error {
 	if c.ts == "" {
-		ts, err := c.postFresh(ctx, rendered)
+		ts, err := c.postFresh(ctx, payload)
 		if err != nil {
 			return err
 		}
 		c.ts = ts
 		return nil
 	}
-	_, _, _, err := c.client.UpdateMessageContext(ctx, c.channel, c.ts, slack.MsgOptionText(rendered, false))
-	return err
+	return payload.update(ctx, c.client, c.channel, c.ts)
 }
 
 // Update renders the latest aggregated content. The first post is immediate;
@@ -104,7 +104,8 @@ func (c *slackStreamingCard) Update(ctx context.Context, content string) error {
 	if c.ts != "" && time.Since(c.lastUpdate) < cardUpdateMinInterval {
 		return nil
 	}
-	rendered := core.MarkdownToSlackMrkdwn(content)
+	payload := renderOutgoing(content, false, false)
+	rendered := payload.text
 	if rendered == "" || rendered == c.lastSent {
 		return nil
 	}
@@ -113,11 +114,12 @@ func (c *slackStreamingCard) Update(ctx context.Context, content string) error {
 			"size", len(rendered), "limit", slackUpdateMaxText)
 		return nil
 	}
-	if err := c.render(ctx, rendered); err != nil {
+	if err := c.render(ctx, payload); err != nil {
 		slog.Debug("slack: streaming card update failed (will retry on next tick / finalize)", "error", err)
 		return nil
 	}
 	c.lastUpdate = time.Now()
+	c.finalized = false
 	c.lastSent = rendered
 	return nil
 }
@@ -134,8 +136,9 @@ func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error
 	if c.failed {
 		return nil
 	}
-	rendered := core.MarkdownToSlackMrkdwn(content)
-	if rendered == "" || rendered == c.lastSent {
+	payload := renderOutgoing(content, false, true)
+	rendered := payload.text
+	if rendered == "" || (rendered == c.lastSent && (c.finalized || len(payload.blocks) == 0 || len(rendered) > slackUpdateMaxText)) {
 		return nil
 	}
 	// Long reply + card already posted: chat.update would 413 with msg_too_long;
@@ -145,18 +148,20 @@ func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error
 	if c.ts != "" && len(rendered) > slackUpdateMaxText {
 		slog.Debug("slack: streaming card finalize switching to fresh postMessage (payload exceeds chat.update limit)",
 			"size", len(rendered), "limit", slackUpdateMaxText)
-		if _, err := c.postFresh(ctx, rendered); err != nil {
+		if _, err := c.postFresh(ctx, payload); err != nil {
 			c.failed = true
 			return fmt.Errorf("slack: finalize streaming card: %w", err)
 		}
 		c.lastSent = rendered
+		c.finalized = true
 		return nil
 	}
-	if err := c.render(ctx, rendered); err != nil {
+	if err := c.render(ctx, payload); err != nil {
 		c.failed = true
 		return fmt.Errorf("slack: finalize streaming card: %w", err)
 	}
 	c.lastSent = rendered
+	c.finalized = true
 	return nil
 }
 
