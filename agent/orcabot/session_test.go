@@ -6,7 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,5 +120,163 @@ func TestNormalAgentLifecycle(t *testing.T) {
 	}
 	if err := a.Stop(); err != nil || first.Alive() {
 		t.Fatal("stop did not end the remaining lease")
+	}
+}
+
+func TestOwnedTerminalSegmentReturnsToOriginalThread(t *testing.T) {
+	const script = runtimeProofFixture + multiAssistantTurn + `
+const request = {...JSON.parse(process.argv[2]), Chat:"chat"};
+run(request, fake(multiAssistantPage(), "own", request.id))
+  .then(result => console.log(JSON.stringify(result)))
+  .catch(err => { console.error(err); process.exitCode = 1; });`
+	helperPath := writeProofTestHelper(t)
+	for _, media := range []bool{false, true} {
+		t.Run(fmt.Sprintf("media=%t", media), func(t *testing.T) {
+			const locator = "Slack source: channel_id=CTEST thread_ts=1797867916.968689 message_ts=1797869184.508599"
+			const root = "1797867916.968689"
+			current := "Please answer the question."
+			input := "answer"
+			if media {
+				current = "Slack message from UTEST:\n" + current
+				input = current
+			}
+			var sends atomic.Int32
+			a := newSessionAgent(&Agent{binding: binding{Chat: "chat"}})
+			a.backend.call = func(ctx context.Context, req operation) (helperResult, error) {
+				switch req.Action {
+				case "probe":
+					return helperResult{Status: "ready"}, nil
+				case "send", "media_prepare":
+					if req.Text != locator+"\n"+current || (req.Action == "media_prepare") != media {
+						t.Error("request content or submission path changed")
+					}
+					receipt := json.RawMessage(fmt.Sprintf(`{"kind":"chat","v":1,"requestId":%q,"orcaSessionId":"chat",
+						"delivery":"admitted_queued","chat":{"sessionId":"chat","operationId":"op",
+						"fingerprint":"payload","commandFingerprint":"command","epoch":"epoch","fence":3}}`, req.ID))
+					if media {
+						return helperResult{Status: "prepared", Admission: receipt}, nil
+					}
+					sends.Add(1)
+					return helperResult{Status: "accepted", Admission: receipt}, nil
+				case "media_send":
+					sends.Add(1)
+					return helperResult{Status: "attempted"}, nil
+				case "final":
+					if req.Structured != media {
+						t.Error("wrong proof path for submitted request")
+					}
+					input, err := json.Marshal(req)
+					if err != nil {
+						t.Errorf("encode diagnostic operation: %v", err)
+						return helperResult{Status: "held"}, nil
+					}
+					cmd := exec.CommandContext(ctx, electron, "-e", script, helperPath, string(input))
+					cmd.Env = []string{"ELECTRON_RUN_AS_NODE=1"}
+					out, err := cmd.CombinedOutput()
+					var result helperResult
+					if err != nil || json.Unmarshal(out, &result) != nil || !validResult("final", result) {
+						t.Errorf("offline proof returned invalid result: %v\n%s", err, out)
+						return helperResult{Status: "held"}, nil
+					}
+					if result.Proof.Final != "final" {
+						t.Errorf("proof did not select the terminal item: %s", out)
+					}
+					return result, nil
+				default:
+					t.Errorf("unexpected diagnostic operation: %s", req.Action)
+					return helperResult{Status: "held"}, nil
+				}
+			}
+			engine := core.NewEngine("thread-delivery-test", a, nil, "", core.LangEnglish)
+			t.Cleanup(func() { _ = engine.Stop() })
+			engine.SetShowContextIndicator(false)
+			engine.SetShowWorkdirIndicator(false)
+			engine.AddAlias("answer", "Please answer the question.")
+			sink := &threadDeliverySink{replies: make(chan threadDelivery, 4)}
+			msg := &core.Message{
+				Platform: "slack", SessionKey: "slack:CTEST:UTEST", UserID: "UTEST", MessageID: "1797869184.508599",
+				Content: input, ExtraContent: locator, ReplyCtx: root,
+			}
+			if media {
+				msg.Files = []core.FileAttachment{{FileName: "example.txt", MimeType: "text/plain", Data: []byte("attachment")}}
+			}
+			engine.ReceiveMessage(sink, msg)
+			select {
+			case reply := <-sink.replies:
+				if sends.Load() != 1 || reply != (threadDelivery{root, "terminal answer"}) {
+					t.Fatalf("got %d submissions and reply %+v, want one terminal answer at %s", sends.Load(), reply, root)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the terminal answer did not reach the reply sink")
+			}
+			select {
+			case reply := <-sink.replies:
+				t.Fatalf("unexpected additional reply: %+v", reply)
+			default:
+			}
+		})
+	}
+}
+
+type threadDelivery struct {
+	root, text string
+}
+
+type threadDeliverySink struct {
+	core.Platform
+	replies chan threadDelivery
+}
+
+func (p *threadDeliverySink) Name() string { return "slack" }
+
+func (p *threadDeliverySink) Send(ctx context.Context, replyCtx any, text string) error {
+	select {
+	case p.replies <- threadDelivery{replyCtx.(string), text}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *threadDeliverySink) Reply(ctx context.Context, replyCtx any, text string) error {
+	return p.Send(ctx, replyCtx, text)
+}
+
+func TestOrcaSlackLocatorPreservesPromptLimit(t *testing.T) {
+	const original = "Slack message from UTEST:\n"
+	const locator = "Slack source: channel_id=CTEST thread_ts=1797867916.968689 message_ts=1797869184.508599\n"
+	long := original + strings.Repeat("文", 980)
+	exact := locator + original + strings.Repeat("x", maxText-len(locator)-len(original))
+	sends := 0
+	a := newSessionAgent(&Agent{binding: binding{Chat: "limit-home"}})
+	t.Cleanup(func() { _ = a.Stop() })
+	a.backend.call = func(_ context.Context, req operation) (helperResult, error) {
+		switch req.Action {
+		case "probe":
+			return helperResult{Status: "ready"}, nil
+		case "send":
+			sends++
+			if req.Text != exact {
+				t.Error("bounded request was modified before submission")
+			}
+			return helperResult{Status: "accepted", Admission: json.RawMessage(`{}`)}, nil
+		case "final":
+			return helperResult{Status: "proved", Text: "answer"}, nil
+		}
+		return helperResult{}, errors.New("unexpected action")
+	}
+	lease, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(long) >= maxText || len(locator+long) <= maxText {
+		t.Fatal("fixture must cross the byte limit only when the locator is present")
+	}
+	if err := lease.Send(locator+long, nil, nil); err == nil ||
+		err.Error() != "orcabot: expected bounded text or supported attachments" || sends != 0 {
+		t.Fatalf("over-limit request should fail explicitly before submission, got sends=%d error=%v", sends, err)
+	}
+	if err := lease.Send(exact, nil, nil); err != nil || sends != 1 {
+		t.Fatalf("request at the byte limit should be delivered intact, got sends=%d error=%v", sends, err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,14 @@ func (rc replyContext) reactionTS() string {
 	return rc.timestamp
 }
 
+func (rc replyContext) mentionSource() string {
+	if !validPolicyID(rc.channel, "CG") || !boundTimestamp.MatchString(rc.timestamp) ||
+		!boundTimestamp.MatchString(rc.msgTS) || rc.timestamp > rc.msgTS {
+		return ""
+	}
+	return fmt.Sprintf("Slack source: channel_id=%s thread_ts=%s message_ts=%s", rc.channel, rc.timestamp, rc.msgTS)
+}
+
 type Platform struct {
 	botToken         string
 	appToken         string
@@ -55,6 +64,7 @@ type Platform struct {
 	mentions         *mentionPolicy
 	mentionBot       string
 	mentionDedupe    core.MessageDedup
+	sharedStatus     sharedStatusCache
 	cancel           context.CancelFunc
 	channelNameCache map[string]string
 	channelCacheMu   sync.RWMutex
@@ -181,16 +191,84 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	}()
 
 	go func() {
-		if err := p.socket.RunContext(ctx); err != nil {
-			slog.Error("slack: socket mode error", "error", err)
+		if err := p.socket.RunContext(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("slack: socket mode stopped", "error", p.redactSocketError(err))
 		}
 	}()
 
-	slog.Info("slack: socket mode connected")
+	slog.Info("slack: socket mode starting", "strict", p.mentions != nil, "bot_user", p.mentionBot)
 	return nil
 }
 
+// socketURL matches websocket URLs, whose query carries a connection ticket.
+var socketURL = regexp.MustCompile(`wss?://\S+`)
+
+func (p *Platform) redactSocketError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := core.RedactToken(core.RedactToken(err.Error(), p.botToken), p.appToken)
+	return socketURL.ReplaceAllString(msg, "wss://[REDACTED]")
+}
+
+// logSocketLifecycle records socket-mode connection state at INFO/WARN so a
+// silent connection failure is visible without debug logging. It reports
+// whether the event is purely a lifecycle event with nothing left to handle.
+func (p *Platform) logSocketLifecycle(evt socketmode.Event) bool {
+	switch evt.Type {
+	case socketmode.EventTypeConnecting:
+		attrs := []any{}
+		if ce, ok := evt.Data.(*slack.ConnectingEvent); ok && ce != nil {
+			attrs = append(attrs, "attempt", ce.Attempt, "connection", ce.ConnectionCount)
+		}
+		slog.Info("slack: socket mode connecting", attrs...)
+	case socketmode.EventTypeConnected:
+		attrs := []any{"strict", p.mentions != nil}
+		if ce, ok := evt.Data.(*socketmode.ConnectedEvent); ok && ce != nil {
+			attrs = append(attrs, "connection", ce.ConnectionCount)
+		}
+		if p.mentions != nil {
+			attrs = append(attrs, "app", p.mentions.app, "team", p.mentions.team, "bot_user", p.mentionBot)
+		}
+		slog.Info("slack: socket mode connected", attrs...)
+	case socketmode.EventTypeConnectionError:
+		attrs := []any{}
+		if ce, ok := evt.Data.(*slack.ConnectionErrorEvent); ok && ce != nil {
+			attrs = append(attrs, "attempt", ce.Attempt, "backoff", ce.Backoff, "error", p.redactSocketError(ce.ErrorObj))
+		}
+		slog.Warn("slack: socket mode connection error", attrs...)
+	case socketmode.EventTypeInvalidAuth:
+		slog.Error("slack: socket mode invalid auth")
+	case socketmode.EventTypeIncomingError:
+		attrs := []any{}
+		if ie, ok := evt.Data.(*slack.IncomingEventError); ok && ie != nil {
+			attrs = append(attrs, "error", p.redactSocketError(ie.ErrorObj))
+		}
+		slog.Warn("slack: socket mode connection lost, reconnecting", attrs...)
+	case socketmode.EventTypeDisconnect:
+		attrs := []any{}
+		if evt.Request != nil {
+			attrs = append(attrs, "reason", evt.Request.Reason)
+		}
+		slog.Warn("slack: socket mode disconnect requested by Slack, reconnecting", attrs...)
+		return false
+	case socketmode.EventTypeHello:
+		attrs := []any{}
+		if evt.Request != nil {
+			attrs = append(attrs, "connections", evt.Request.NumConnections)
+		}
+		slog.Info("slack: socket mode hello", attrs...)
+		return false
+	default:
+		return false
+	}
+	return true
+}
+
 func (p *Platform) handleEvent(evt socketmode.Event) {
+	if p.logSocketLifecycle(evt) {
+		return
+	}
 	if p.boundIngress != nil {
 		p.handleBoundEvent(evt)
 		return
@@ -250,16 +328,18 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 				if content == "" && len(images) == 0 && audio == nil && len(docFiles) == 0 {
 					return
 				}
+				rc := replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ev.TimeStamp}
 				msg := &core.Message{
 					SessionKey: sessionKey, Platform: "slack",
 					UserID: ev.User, UserName: p.resolveUserName(ev.User),
-					ChatName:  p.resolveChannelNameForMsg(ev.Channel),
-					Content:   content,
-					Images:    images,
-					Files:     docFiles,
-					Audio:     audio,
-					MessageID: ev.TimeStamp,
-					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ev.TimeStamp},
+					ChatName:     p.resolveChannelNameForMsg(ev.Channel),
+					Content:      content,
+					ExtraContent: rc.mentionSource(),
+					Images:       images,
+					Files:        docFiles,
+					Audio:        audio,
+					MessageID:    ev.TimeStamp,
+					ReplyCtx:     rc,
 				}
 				p.handler(p, msg)
 
@@ -359,13 +439,6 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 		}
 		slog.Debug("slack: slash command", "command", cmd.Command, "text", cmd.Text, "user", cmd.UserID)
 		p.handler(p, msg)
-
-	case socketmode.EventTypeConnecting:
-		slog.Debug("slack: connecting...")
-	case socketmode.EventTypeConnected:
-		slog.Info("slack: connected")
-	case socketmode.EventTypeConnectionError:
-		slog.Error("slack: connection error")
 	}
 }
 

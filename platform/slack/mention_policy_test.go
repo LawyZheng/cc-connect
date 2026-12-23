@@ -40,6 +40,7 @@ func TestStrictSlackMentionAdmissions(t *testing.T) {
 		{"case mismatch", strings.Replace(base, "UMEMBER", "umember", 1), "ATEST", "TTEST", ""},
 		{"unlisted actor", strings.Replace(base, "UMEMBER", "UOTHER", 1), "ATEST", "TTEST", ""},
 		{"unlisted channel", strings.Replace(base, "CONE", "COTHER", 1), "ATEST", "TTEST", ""},
+		{"unlisted channel threaded", strings.Replace(base, "CONE", "COTHER", 1) + fmt.Sprintf(`,"thread_ts":%q`, root), "ATEST", "TTEST", ""},
 		{"self", strings.Replace(base, "UMEMBER", "UBOT", 1), "ATEST", "TTEST", ""},
 		{"other bot", base + `,"bot_id":"BOTHER"`, "ATEST", "TTEST", ""},
 		{"wrong mention", strings.Replace(base, "<@UBOT>", "<@UBOTOTHER>", 1), "ATEST", "TTEST", ""},

@@ -8,6 +8,8 @@ const { agentJournalSubmissionKey } = require(root +
 const present = (x) => typeof x === "string" && x.length > 0;
 const integer = (x) => Number.isSafeInteger(x) && x >= 0;
 const sameCursor = (a, b) => a?.epoch === b?.epoch && integer(a?.sequence) && a.sequence === b.sequence;
+const comparePosition = (a, b) => a.sequence - b.sequence || (a.sequenceIndex ?? 0) - (b.sequenceIndex ?? 0);
+const hasTurnPosition = i => i.turnScope.kind === "turn" && (i.sequenceIndex === undefined || integer(i.sequenceIndex));
 class ProofRejection extends Error {
   constructor(reason) { super(reason); this.reason = reason; }
 }
@@ -197,7 +199,7 @@ async function exportRoot(call, op) {
   return { path, identity: sha256(JSON.stringify([path, String(info.dev), String(info.ino)])) };
 }
 
-async function readExport(call, op, scoped, finalSequence) {
+async function readExport(call, op, scoped, final) {
   const leaf = exportLeaf(op.id);
   const writes = scoped.filter(i => i.body?.kind === "tool-call" && i.body.name === "write_file" &&
     typeof i.body.input?.file_path === "string" &&
@@ -205,7 +207,7 @@ async function readExport(call, op, scoped, finalSequence) {
   if (writes.length === 0) return null;
   const workspace = await exportRoot(call, op);
   const path = workspace.path + "/" + leaf;
-  requireProof(workspace.identity === op.exportIdentity && writes.length === 1 && writes[0].sequence < finalSequence);
+  requireProof(workspace.identity === op.exportIdentity && writes.length === 1 && comparePosition(writes[0], final) < 0);
   const { state, input } = writes[0].body;
   requireProof(state === "completed" && (input.file_path === path || input.file_path === leaf) &&
     present(input.content) && !input.content.includes("\0") && Buffer.byteLength(input.content) <= (16 << 10));
@@ -228,14 +230,25 @@ async function prove(call, receipt, deadline, structured = false, inlineImages =
     return { status: "held", reason: "turn_unproven" };
   }
   requireProof(t.body.state === "completed" && t.body.outcome === "success");
-  const scoped = items.filter(i => i.turnScope?.turnItemId === t.itemId);
+  const scoped = items.filter(i => i.turnScope?.turnItemId === t.itemId &&
+    i.agentId === undefined && i.parentAgentId === undefined && i.providerParentRef === undefined &&
+    i.producerKind !== "background");
   const messages = scoped.filter(i => i.body?.kind === "message" && i.body.role === "assistant");
-  if (messages.length !== 1 || !messages[0].body.blocks?.length) {
-    return { status: "held", reason: "invalid_evidence" };
-  }
+  requireProof(messages.length > 0 && messages.every(hasTurnPosition));
+  messages.sort(comparePosition);
+  const final = messages.at(-1);
+  // The journal orders assistant segments without a final-answer phase.
+  requireProof(messages.length === 1 || comparePosition(messages.at(-2), final) < 0);
+  const tools = scoped.filter(i => i.body.kind === "tool-call");
+  requireProof(tools.every(i => hasTurnPosition(i) && comparePosition(i, final) < 0 &&
+    ["completed", "failed"].includes(i.body.state) && i.body.endedAs !== "unverifiable"));
+  requireProof(scoped.filter(i => ["approval", "question"].includes(i.body.kind))
+    .every(i => hasTurnPosition(i) && comparePosition(i, final) < 0 &&
+      ["resolved", "cancelled"].includes(i.body.resolution?.state)));
+  requireProof(Array.isArray(final.body.blocks) && final.body.blocks.length > 0);
   const parts = [], images = [];
-  for (const block of messages[0].body.blocks) {
-    if (block.truncated || block.preview || block.shortened) return { status: "held", reason: "invalid_evidence" };
+  for (const block of final.body.blocks) {
+    if (!block || block.truncated || block.preview || block.shortened) return { status: "held", reason: "invalid_evidence" };
     if (block.type === "text" && present(block.text)) {
       parts.push(block.text);
       continue;
@@ -246,11 +259,12 @@ async function prove(call, receipt, deadline, structured = false, inlineImages =
     images.push(image);
   }
   const text = parts.join("\n");
+  requireProof(text.trim() !== "" || images.length > 0);
   if (Buffer.byteLength(text) > 3000) return { status: "held", reason: "output_limit" };
-  const file = op.exportIdentity && await readExport(call, op, scoped, messages[0].sequence);
+  const file = op.exportIdentity && await readExport(call, op, scoped, final);
   return { status: "proved", text, ...(file ? { file } : {}), ...(images.length ? { images } : {}), proof: { fence: s.fence, providerItemId: s.providerItemId,
     handoverOperation: s.clientMessageId, acceptedSequence: s.acceptedSequence,
-    turn: t.itemId, final: messages[0].itemId } };
+    turn: t.itemId, final: final.itemId } };
 }
 
 async function run(op, client) {
