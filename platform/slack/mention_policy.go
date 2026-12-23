@@ -218,6 +218,9 @@ func (p *Platform) handleStrictEvent(evt socketmode.Event) {
 					slog.Warn("slack: strict attachment rejected")
 					return
 				}
+				if rc := message.ReplyCtx.(replyContext); rc.origin.Kind == "app_mention" {
+					message.ExtraContent = rc.mentionSource()
+				}
 				p.handler(p, message)
 			}
 		}

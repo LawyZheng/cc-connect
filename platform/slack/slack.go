@@ -43,6 +43,14 @@ func (rc replyContext) reactionTS() string {
 	return rc.timestamp
 }
 
+func (rc replyContext) mentionSource() string {
+	if !validPolicyID(rc.channel, "CG") || !boundTimestamp.MatchString(rc.timestamp) ||
+		!boundTimestamp.MatchString(rc.msgTS) || rc.timestamp > rc.msgTS {
+		return ""
+	}
+	return fmt.Sprintf("Slack source: channel_id=%s thread_ts=%s message_ts=%s", rc.channel, rc.timestamp, rc.msgTS)
+}
+
 type Platform struct {
 	botToken         string
 	appToken         string
@@ -250,16 +258,18 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 				if content == "" && len(images) == 0 && audio == nil && len(docFiles) == 0 {
 					return
 				}
+				rc := replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ev.TimeStamp}
 				msg := &core.Message{
 					SessionKey: sessionKey, Platform: "slack",
 					UserID: ev.User, UserName: p.resolveUserName(ev.User),
-					ChatName:  p.resolveChannelNameForMsg(ev.Channel),
-					Content:   content,
-					Images:    images,
-					Files:     docFiles,
-					Audio:     audio,
-					MessageID: ev.TimeStamp,
-					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ev.TimeStamp},
+					ChatName:     p.resolveChannelNameForMsg(ev.Channel),
+					Content:      content,
+					ExtraContent: rc.mentionSource(),
+					Images:       images,
+					Files:        docFiles,
+					Audio:        audio,
+					MessageID:    ev.TimeStamp,
+					ReplyCtx:     rc,
 				}
 				p.handler(p, msg)
 

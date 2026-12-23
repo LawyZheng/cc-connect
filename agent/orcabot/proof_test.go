@@ -9,7 +9,8 @@ import (
 	"testing"
 )
 
-func TestRuntimeProofRejectsAmbiguousEvidence(t *testing.T) {
+func writeProofTestHelper(t *testing.T) string {
+	t.Helper()
 	if _, err := os.Stat(electron); os.IsNotExist(err) {
 		t.Skip("packaged Orca runtime is unavailable for helper proof fixtures")
 	}
@@ -17,7 +18,10 @@ func TestRuntimeProofRejectsAmbiguousEvidence(t *testing.T) {
 	if err := os.WriteFile(helperPath, []byte(helper), 0600); err != nil {
 		t.Fatal(err)
 	}
-	const script = `
+	return helperPath
+}
+
+const runtimeProofFixture = `
 const {run} = require(process.argv[1]);
 const a = require("node:assert/strict");
 const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -34,11 +38,109 @@ const page = {sessionId:"chat", epoch:"epoch", direction:"tail", fence:4, hasOld
     state:"completed", outcome:"success"}},
     {itemId:"final", revision:1, observedAt:1, sequence:3, turnScope:{kind:"turn", turnItemId:"turn"}, body:{kind:"message", role:"assistant",
      blocks:[{type:"text", text:"bound"}]}}]};
-const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
+const fake = (p, turn="own", requestId=id) => ({call:async (method) => ({ok:true, result:{
   "bots.chats":{chats:[{id:"chat", home:true, closed:false}]},
-  "agent.wait":{requestId:id, orcaSessionId:"chat", status:"done", turn, outcome:"success"},
+  "agent.wait":{requestId, orcaSessionId:"chat", status:"done", turn, outcome:"success"},
   "agentSession.history":{ok:true, page:p}
 }[method]})});
+`
+
+const multiAssistantTurn = `
+function multiAssistantPage() {
+  const evidence = structuredClone(page);
+  const final = evidence.items.pop();
+  const assistant = (itemId, sequence, text) => ({...final, itemId, sequence,
+    body:{kind:"message", role:"assistant", blocks:[{type:"text", text}]}});
+  const tool = (itemId, sequence) => ({...final, itemId, sequence,
+    body:{kind:"tool-call", name:"read_context", state:"completed"}});
+  final.sequence = 9;
+  final.body.blocks[0].text = "terminal answer";
+  evidence.items.push(assistant("commentary-1", 3, "first commentary"), tool("read-1", 4),
+    assistant("commentary-2", 5, "second commentary"), tool("read-2", 6), final);
+  evidence.liveCursor.sequence = 9;
+  return evidence;
+}
+`
+
+func TestRuntimeProofDeliversTerminalParentSegment(t *testing.T) {
+	const script = runtimeProofFixture + multiAssistantTurn + `
+(async () => {
+  for (const structured of [false, true]) {
+    const request = {...op, structured};
+    const evidence = multiAssistantPage();
+    const final = evidence.items.at(-1);
+    const commentary = evidence.items.find(i => i.itemId === "commentary-2");
+    Object.assign(evidence.items.find(i => i.itemId === "read-1").body,
+      {state:"failed", endedAs:"interrupted"});
+    final.sequenceIndex = 1;
+    commentary.sequence = final.sequence;
+    // The ordered position decides the result, including rows with the same sequence.
+    evidence.items.reverse();
+    evidence.items.push(
+      {...final, itemId:"prior-question", sequence:7, body:{kind:"question",
+        resolution:{state:"resolved", selectedOptionId:"yes", resolvedBy:"user", resolvedAt:7}}},
+      {...final, itemId:"prior-approval", sequence:8, body:{kind:"approval",
+        resolution:{state:"cancelled", selectedOptionId:null, resolvedBy:"user", resolvedAt:8}}},
+      {...final, itemId:"foreign", sequence:10, turnScope:{kind:"turn", turnItemId:"foreign"}},
+      {...final, itemId:"child", sequence:11, agentId:"child", producerKind:"agent"},
+      {...final, itemId:"background", sequence:12, producerKind:"background",
+        body:{kind:"tool-call", name:"background", state:"running"}}
+    );
+    evidence.liveCursor.sequence = 12;
+    const result = await run(request, fake(evidence));
+    a.equal(result.status, "proved", JSON.stringify(result));
+    a.equal(result.text, "terminal answer");
+    a.equal(result.proof.final, "final");
+
+    const heldCases = [
+      ["ambiguous position", (p, last) => p.items.push({...last, itemId:"same position"})],
+      ["invalid position", (_, last) => { last.sequenceIndex = -1; }],
+      ["uncertain turn scope", (_, last) => { last.turnScope.kind = "unknown"; }],
+      ["empty terminal", (_, last) => { last.body.blocks = []; }],
+      ["whitespace terminal", (_, last) => { last.body.blocks[0].text = " "; }],
+      ["unsupported terminal", (_, last) => { last.body.blocks = [{type:"tool-call"}]; }],
+      ["shortened terminal", (_, last) => { last.shortened = true; }],
+      ["truncated terminal block", (_, last) => { last.body.blocks[0].truncated = true; }],
+      ["later foreground tool", p => {
+        p.items.find(i => i.itemId === "read-2").sequence = 10;
+        p.liveCursor.sequence = 10;
+      }],
+      ["running foreground tool", p => { p.items.find(i => i.itemId === "read-2").body.state = "running"; }],
+      ["unverifiable tool", p => {
+        Object.assign(p.items.find(i => i.itemId === "read-2").body, {state:"failed", endedAs:"unverifiable"});
+      }],
+      ["unknown tool state", p => { p.items.find(i => i.itemId === "read-2").body.state = "unknown"; }],
+      ["pending question", p => {
+        p.items.find(i => i.itemId === "read-2").body = {kind:"question", resolution:{state:"pending"}};
+      }],
+      ["unknown approval resolution", p => {
+        p.items.find(i => i.itemId === "read-2").body = {kind:"approval", resolution:{state:"unknown"}};
+      }],
+      ["resolved question at terminal position", (p, last) => {
+        p.items.push({...last, itemId:"late-question", body:{kind:"question",
+          resolution:{state:"resolved", selectedOptionId:"yes", resolvedBy:"user", resolvedAt:10}}});
+      }],
+      ["cancelled approval after terminal position", (p, last) => {
+        p.items.push({...last, itemId:"late-approval", sequenceIndex:1, body:{kind:"approval",
+          resolution:{state:"cancelled", selectedOptionId:null, resolvedBy:"user", resolvedAt:10}}});
+      }]
+    ];
+    for (const [name, mutate] of heldCases) {
+      const held = multiAssistantPage();
+      mutate(held, held.items.at(-1));
+      a.deepEqual(await run(request, fake(held)), {status:"held", reason:"invalid_evidence"}, name);
+    }
+  }
+})().catch(err => { console.error(err); process.exitCode = 1; });`
+	cmd := exec.Command(electron, "-e", script, writeProofTestHelper(t))
+	cmd.Env = []string{"ELECTRON_RUN_AS_NODE=1"}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("terminal parent segment proof: %v\n%s", err, output)
+	}
+}
+
+func TestRuntimeProofRejectsAmbiguousEvidence(t *testing.T) {
+	const script = runtimeProofFixture + `
 (async () => {
   a.equal((await run(op, fake(page))).text, "bound");
   const fs = require("node:fs"), os = require("node:os");
@@ -46,9 +148,10 @@ const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
   const leaf = "cc-output-" + id + ".txt", name = dir + "/" + leaf;
   try {
     const evidence = structuredClone(page);
-    const extra = { ...evidence.items[2], sequence:3, itemId:"write",
+    const extra = { ...evidence.items[2], sequence:4, sequenceIndex:1, itemId:"write",
       body:{kind:"tool-call", name:"write_file", state:"completed", input:{file_path:name,content:"export bytes"}} };
     evidence.items[2].sequence = 4;
+    evidence.items[2].sequenceIndex = 2;
     evidence.items.splice(2,0,extra);
     evidence.liveCursor.sequence = 4;
     let reads = 0, bytes = Buffer.from("export bytes").toString("base64");
@@ -70,7 +173,14 @@ const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
     const final = {...op, ExportWorkspace:workspace, exportIdentity:ready.exportIdentity};
     fs.writeFileSync(name, "export bytes");
     await a.rejects(run(prep,fakeExport));
-    a.equal((await run(final,fakeExport)).file,bytes);
+    const exported = await run(final,fakeExport);
+    a.equal(exported.status, "proved", "same-sequence export must precede final by index");
+    a.equal(exported.file,bytes);
+    for (const index of [2, 3]) {
+      extra.sequenceIndex = index;
+      a.deepEqual(await run(final,fakeExport), {status:"held", reason:"invalid_evidence"});
+    }
+    extra.sequenceIndex = 1;
     extra.turnScope = {kind:"turn",turnItemId:"unrelated"};
     a.equal((await run(final,fakeExport)).file,undefined);
     a.equal(reads,1);
@@ -225,7 +335,7 @@ const fake = (p, turn="own") => ({call:async (method) => ({ok:true, result:{
     a.equal((await run(op, fake(changed))).status, "held");
   }
 })().catch(err => { console.error(err); process.exitCode = 1; });`
-	cmd := exec.Command(electron, "-e", script, helperPath)
+	cmd := exec.Command(electron, "-e", script, writeProofTestHelper(t))
 	cmd.Env = []string{"ELECTRON_RUN_AS_NODE=1"}
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("bundled executable proof fixtures: %v\n%s", err, output)
