@@ -20,9 +20,31 @@ import (
 var policyID = regexp.MustCompile(`^[A-Z][A-Z0-9]+$`)
 var literalSlackText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
+// anyMentionChannel in mention_channels admits owner mentions from every
+// channel the bot is already a member of.
+const anyMentionChannel = "*"
+
 type mentionPolicy struct {
 	app, team, dm, owner string
 	channels, senders    []string
+	anyChannel           bool
+}
+
+// mentionChannels parses mention_channels: either exact channel IDs or the
+// single wildcard "*".
+func mentionChannels(raw any) ([]string, bool, error) {
+	switch list := raw.(type) {
+	case []string:
+		if len(list) == 1 && list[0] == anyMentionChannel {
+			return nil, true, nil
+		}
+	case []any:
+		if len(list) == 1 && list[0] == anyMentionChannel {
+			return nil, true, nil
+		}
+	}
+	ids, err := policyIDs(raw, "CG")
+	return ids, false, err
 }
 
 func policyIDs(raw any, prefixes string) ([]string, error) {
@@ -68,14 +90,18 @@ func parseMentionPolicy(opts map[string]any) (*mentionPolicy, error) {
 	team, _ := opts["strict_team"].(string)
 	dm, _ := opts["strict_dm"].(string)
 	owner, _ := opts["strict_owner"].(string)
-	channels, channelErr := policyIDs(opts["mention_channels"], "CG")
+	channels, anyChannel, channelErr := mentionChannels(opts["mention_channels"])
 	senders, senderErr := policyIDs(opts["mention_senders"], "UW")
 	if !validPolicyID(app, "A") || !validPolicyID(team, "T") ||
 		!validPolicyID(dm, "D") || !validPolicyID(owner, "UW") ||
-		channelErr != nil || senderErr != nil || (len(channels) == 0) != (len(senders) == 0) {
+		channelErr != nil || senderErr != nil || (len(channels) == 0 && !anyChannel) != (len(senders) == 0) {
 		return nil, errors.New("slack: strict mode requires exact app, team, owner and DM IDs, and paired mention allowlists")
 	}
-	return &mentionPolicy{app: app, team: team, dm: dm, owner: owner, channels: channels, senders: senders}, nil
+	// Admitting every channel never widens sender authority beyond the owner.
+	if anyChannel && slices.ContainsFunc(senders, func(id string) bool { return id != owner }) {
+		return nil, errors.New(`slack: mention_channels = ["*"] requires mention_senders to list only strict_owner`)
+	}
+	return &mentionPolicy{app: app, team: team, dm: dm, owner: owner, channels: channels, senders: senders, anyChannel: anyChannel}, nil
 }
 
 func (policy *mentionPolicy) allows(o core.BoundOrigin) bool {
@@ -102,10 +128,12 @@ func (policy *mentionPolicy) denyReason(o core.BoundOrigin) string {
 		return "not_addressed"
 	case o.Thread == "":
 		return "no_thread"
-	case !slices.Contains(policy.channels, o.Channel):
+	case !policy.anyChannel && !slices.Contains(policy.channels, o.Channel):
 		return "channel_not_allowlisted"
 	case !slices.Contains(policy.senders, o.User):
 		return "sender_not_allowlisted"
+	case policy.anyChannel && o.User != policy.owner:
+		return "sender_not_owner"
 	}
 	return ""
 }
@@ -262,13 +290,6 @@ func (p *Platform) handleStrictEvent(evt socketmode.Event) {
 // admitStrictEvent runs the strict policy over one Events API callback and
 // logs every dropped event with its channel, user and reason (never its text).
 func (p *Platform) admitStrictEvent(data slackevents.EventsAPIEvent, payload json.RawMessage) (*core.Message, bool) {
-	var outer struct {
-		ExtShared bool `json:"is_ext_shared_channel"`
-	}
-	if len(payload) != 0 && json.Unmarshal(payload, &outer) == nil && outer.ExtShared {
-		logStrictDrop(data, p.mentionBot, "external_shared_channel")
-		return nil, false
-	}
 	message, files, reason := p.strictInput(data, true)
 	if reason != "" {
 		logStrictDrop(data, p.mentionBot, reason)
@@ -279,7 +300,14 @@ func (p *Platform) admitStrictEvent(data slackevents.EventsAPIEvent, payload jso
 		return nil, false
 	}
 	if rc := message.ReplyCtx.(replyContext); rc.origin.Kind == "app_mention" {
-		message.ExtraContent = rc.mentionSource()
+		var parts []string
+		if p.sharedChannel(rc.origin.Channel, payload) {
+			parts = append(parts, sharedChannelNotice)
+		}
+		if source := rc.mentionSource(); source != "" {
+			parts = append(parts, source)
+		}
+		message.ExtraContent = strings.Join(parts, "\n")
 	}
 	return message, true
 }

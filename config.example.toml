@@ -2180,5 +2180,5 @@ app_secret = "your-feishu-app-secret"
 # strict_team = "T..."
 # strict_owner = "U..."
 # strict_dm = "D..."
-# mention_channels = ["C...", "G..."]
+# mention_channels = ["C...", "G..."]   # or ["*"]: any channel the bot is in (owner-only senders)
 # mention_senders = ["U..."]

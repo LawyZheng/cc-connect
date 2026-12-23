@@ -40,11 +40,16 @@ func strictTestPolicy(t *testing.T) *mentionPolicy {
 func strictTestEvent(t *testing.T, eventID, fields string) (slackevents.EventsAPIEvent, json.RawMessage) {
 	t.Helper()
 	raw := json.RawMessage(fmt.Sprintf(`{"type":"event_callback","api_app_id":"ATEST","team_id":"TTEST","event_id":%q,"event":{%s}}`, eventID, fields))
+	return parseStrictTestPayload(t, raw), raw
+}
+
+func parseStrictTestPayload(t *testing.T, raw json.RawMessage) slackevents.EventsAPIEvent {
+	t.Helper()
 	event, err := slackevents.ParseEvent(raw, slackevents.OptionNoVerifyToken())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return event, raw
+	return event
 }
 
 func TestMentionPolicyDenyReasons(t *testing.T) {
@@ -87,15 +92,13 @@ func TestStrictPolicyDropsAreLogged(t *testing.T) {
 		return fmt.Sprintf(`"type":"app_mention","channel":%q,"user":%q,"text":"<@UBOT> secret words","ts":%q,"thread_ts":%q`, channel, user, ts, root)
 	}
 	for _, tc := range []struct {
-		name, fields, outer, wantReason, wantChannel, wantUser string
-		wantInfo                                               bool
+		name, fields, wantReason, wantChannel, wantUser string
+		wantInfo                                        bool
 	}{
 		{name: "mention in unlisted channel", fields: mention("COTHER", "UOWNER"),
 			wantReason: "channel_not_allowlisted", wantChannel: "COTHER", wantUser: "UOWNER", wantInfo: true},
 		{name: "mention from unlisted sender", fields: mention("CONE", "UOTHER"),
 			wantReason: "sender_not_allowlisted", wantChannel: "CONE", wantUser: "UOTHER", wantInfo: true},
-		{name: "mention in external shared channel", fields: mention("CONE", "UOWNER"), outer: `,"is_ext_shared_channel":true`,
-			wantReason: "external_shared_channel", wantChannel: "CONE", wantUser: "UOWNER", wantInfo: true},
 		{name: "dm from non-owner", fields: fmt.Sprintf(`"type":"message","channel_type":"im","channel":"DTEST","user":"UOTHER","text":"hi","ts":%q`, ts),
 			wantReason: "dm_sender_not_owner", wantChannel: "DTEST", wantUser: "UOTHER", wantInfo: true},
 		{name: "ambient channel chatter", fields: fmt.Sprintf(`"type":"message","channel_type":"channel","channel":"CONE","user":"UOWNER","text":"hi","ts":%q`, ts),
@@ -106,9 +109,6 @@ func TestStrictPolicyDropsAreLogged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &Platform{mentions: strictTestPolicy(t), mentionBot: "UBOT", allowFrom: "UOWNER,UOTHER"}
 			data, raw := strictTestEvent(t, "EvDrop", tc.fields)
-			if tc.outer != "" {
-				raw = json.RawMessage(strings.TrimSuffix(string(raw), "}") + tc.outer + "}")
-			}
 
 			info := captureLogs(t, slog.LevelInfo)
 			if _, ok := p.admitStrictEvent(data, raw); ok {

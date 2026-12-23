@@ -67,6 +67,10 @@ func TestSlackMentionSourceLocator(t *testing.T) {
 				t.Fatal(err)
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.strict && r.URL.Path == "/conversations.info" {
+					fmt.Fprintf(w, `{"ok":true,"channel":{"id":%q,"is_channel":true}}`, channel)
+					return
+				}
 				t.Errorf("unexpected Slack API call: %s", r.URL.Path)
 				w.WriteHeader(http.StatusBadRequest)
 			}))

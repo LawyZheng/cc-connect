@@ -64,6 +64,7 @@ type Platform struct {
 	mentions         *mentionPolicy
 	mentionBot       string
 	mentionDedupe    core.MessageDedup
+	sharedStatus     sharedStatusCache
 	cancel           context.CancelFunc
 	channelNameCache map[string]string
 	channelCacheMu   sync.RWMutex
