@@ -79,14 +79,35 @@ func parseMentionPolicy(opts map[string]any) (*mentionPolicy, error) {
 }
 
 func (policy *mentionPolicy) allows(o core.BoundOrigin) bool {
-	if o.App != policy.app || o.Team != policy.team {
-		return false
+	return policy.denyReason(o) == ""
+}
+
+// denyReason explains why an origin falls outside the strict policy; it
+// returns "" when the origin is admitted.
+func (policy *mentionPolicy) denyReason(o core.BoundOrigin) string {
+	switch {
+	case o.App != policy.app:
+		return "wrong_app"
+	case o.Team != policy.team:
+		return "wrong_team"
+	case o.Kind == "im":
+		if o.Channel != policy.dm {
+			return "dm_not_allowed"
+		}
+		if o.User != policy.owner {
+			return "dm_sender_not_owner"
+		}
+		return ""
+	case o.Kind != "app_mention":
+		return "not_addressed"
+	case o.Thread == "":
+		return "no_thread"
+	case !slices.Contains(policy.channels, o.Channel):
+		return "channel_not_allowlisted"
+	case !slices.Contains(policy.senders, o.User):
+		return "sender_not_allowlisted"
 	}
-	if o.Kind == "im" {
-		return o.Channel == policy.dm && o.User == policy.owner
-	}
-	return o.Kind == "app_mention" && o.Thread != "" &&
-		slices.Contains(policy.channels, o.Channel) && slices.Contains(policy.senders, o.User)
+	return ""
 }
 
 func (p *Platform) verifiedReply(rc replyContext) bool {
@@ -106,14 +127,16 @@ func (p *Platform) verifyMentionBot(ctx context.Context) error {
 }
 
 func (p *Platform) strictMessage(data slackevents.EventsAPIEvent) (*core.Message, bool) {
-	msg, _, ok := p.strictInput(data, false)
-	return msg, ok
+	msg, _, reason := p.strictInput(data, false)
+	return msg, reason == ""
 }
 
-func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) (*core.Message, []string, bool) {
+// strictInput admits one Events API callback under the strict policy. It
+// returns a non-empty drop reason (and no message) when the event is rejected.
+func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) (*core.Message, []string, string) {
 	cb, ok := data.Data.(*slackevents.EventsAPICallbackEvent)
 	if !ok || cb.InnerEvent == nil {
-		return nil, nil, false
+		return nil, nil, "malformed_event"
 	}
 	var identity struct {
 		Team  string `json:"team"`
@@ -121,24 +144,37 @@ func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) 
 			ID string `json:"id"`
 		} `json:"files"`
 	}
-	if json.Unmarshal(*cb.InnerEvent, &identity) != nil || (identity.Team != "" && identity.Team != cb.TeamID) {
-		return nil, nil, false
+	if json.Unmarshal(*cb.InnerEvent, &identity) != nil {
+		return nil, nil, "malformed_event"
+	}
+	if identity.Team != "" && identity.Team != cb.TeamID {
+		return nil, nil, "foreign_team"
 	}
 	origin, text, valid := messageInput(data, withFiles)
 	if !valid {
 		origin, text, valid = mentionInput(data, withFiles)
 	}
-	if !valid || !p.mentions.allows(origin) || !core.AllowList(p.allowFrom, origin.User) ||
-		origin.User == p.mentionBot || !validPolicyID(origin.User, "UW") {
-		return nil, nil, false
+	if !valid {
+		return nil, nil, "unsupported_event"
+	}
+	if reason := p.mentions.denyReason(origin); reason != "" {
+		return nil, nil, reason
+	}
+	switch {
+	case !core.AllowList(p.allowFrom, origin.User):
+		return nil, nil, "allow_from_denied"
+	case origin.User == p.mentionBot:
+		return nil, nil, "self"
+	case !validPolicyID(origin.User, "UW"):
+		return nil, nil, "invalid_user"
 	}
 	var files []string
 	if len(identity.Files) > 4 || (!withFiles && len(identity.Files) != 0) {
-		return nil, nil, false
+		return nil, nil, "files_not_allowed"
 	}
 	for _, file := range identity.Files {
 		if !validPolicyID(file.ID, "F") || slices.Contains(files, file.ID) {
-			return nil, nil, false
+			return nil, nil, "invalid_file"
 		}
 		files = append(files, file.ID)
 	}
@@ -147,24 +183,24 @@ func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) 
 	at := time.Unix(seconds, micros*1000)
 	// The acceptance window is no longer than the in-process dedupe window.
 	if core.IsOldMessage(at) || time.Since(at) >= time.Minute || at.After(time.Now().Add(2*time.Second)) {
-		return nil, nil, false
+		return nil, nil, "outside_time_window"
 	}
 	shared := origin.Kind == "app_mention"
 	if shared {
 		before, after, mentioned := strings.Cut(text, "<@"+p.mentionBot+">")
 		if !mentioned {
-			return nil, nil, false
+			return nil, nil, "bot_not_mentioned"
 		}
 		text = before + after
 	}
 	text = strings.TrimSpace(text)
 	if (text == "" && len(files) == 0) || (strings.HasPrefix(text, "/") &&
 		(shared || len(files) != 0 || (text != "/stop" && text != "/cancel"))) {
-		return nil, nil, false
+		return nil, nil, "empty_or_command"
 	}
 	if p.mentionDedupe.IsDuplicate("event:"+origin.Event) ||
 		p.mentionDedupe.IsDuplicate("message:"+origin.Channel+":"+origin.Timestamp) {
-		return nil, nil, false
+		return nil, nil, "duplicate"
 	}
 	if shared {
 		text = fmt.Sprintf("Slack message from %s:\n%s", origin.User, text)
@@ -174,7 +210,7 @@ func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) 
 		Platform:   "slack", UserID: origin.User, ChannelID: origin.Channel, ChannelKey: origin.Channel,
 		MessageID: origin.Timestamp, UserMessageTimeMs: at.UnixMilli(),
 		Content: text, ReplyCtx: replyContext{channel: origin.Channel, timestamp: origin.Thread, msgTS: origin.Timestamp, origin: origin},
-	}, files, true
+	}, files, ""
 }
 
 func mentionInput(data slackevents.EventsAPIEvent, allowFiles bool) (core.BoundOrigin, string, bool) {
@@ -211,18 +247,85 @@ func (p *Platform) handleStrictEvent(evt socketmode.Event) {
 	if evt.Request != nil {
 		p.socket.Ack(*evt.Request)
 	}
-	if evt.Type == socketmode.EventTypeEventsAPI && evt.Request != nil {
-		if data, ok := evt.Data.(slackevents.EventsAPIEvent); ok {
-			if message, files, valid := p.strictInput(data, true); valid {
-				if len(files) != 0 && p.loadStrictFiles(message, files) != nil {
-					slog.Warn("slack: strict attachment rejected")
-					return
-				}
-				if rc := message.ReplyCtx.(replyContext); rc.origin.Kind == "app_mention" {
-					message.ExtraContent = rc.mentionSource()
-				}
-				p.handler(p, message)
-			}
-		}
+	if evt.Type != socketmode.EventTypeEventsAPI || evt.Request == nil {
+		return
 	}
+	data, ok := evt.Data.(slackevents.EventsAPIEvent)
+	if !ok {
+		return
+	}
+	if message, ok := p.admitStrictEvent(data, evt.Request.Payload); ok {
+		p.handler(p, message)
+	}
+}
+
+// admitStrictEvent runs the strict policy over one Events API callback and
+// logs every dropped event with its channel, user and reason (never its text).
+func (p *Platform) admitStrictEvent(data slackevents.EventsAPIEvent, payload json.RawMessage) (*core.Message, bool) {
+	var outer struct {
+		ExtShared bool `json:"is_ext_shared_channel"`
+	}
+	if len(payload) != 0 && json.Unmarshal(payload, &outer) == nil && outer.ExtShared {
+		logStrictDrop(data, p.mentionBot, "external_shared_channel")
+		return nil, false
+	}
+	message, files, reason := p.strictInput(data, true)
+	if reason != "" {
+		logStrictDrop(data, p.mentionBot, reason)
+		return nil, false
+	}
+	if len(files) != 0 && p.loadStrictFiles(message, files) != nil {
+		logStrictDrop(data, p.mentionBot, "attachment_rejected")
+		return nil, false
+	}
+	if rc := message.ReplyCtx.(replyContext); rc.origin.Kind == "app_mention" {
+		message.ExtraContent = rc.mentionSource()
+	}
+	return message, true
+}
+
+// strictEventSummary is the non-sensitive subset of an inner event used for
+// drop diagnostics.
+type strictEventSummary struct {
+	Type        string `json:"type"`
+	Subtype     string `json:"subtype"`
+	Channel     string `json:"channel"`
+	ChannelType string `json:"channel_type"`
+	User        string `json:"user"`
+	BotID       string `json:"bot_id"`
+}
+
+func summarizeStrictEvent(data slackevents.EventsAPIEvent) strictEventSummary {
+	var s strictEventSummary
+	if cb, ok := data.Data.(*slackevents.EventsAPICallbackEvent); ok && cb.InnerEvent != nil {
+		_ = json.Unmarshal(*cb.InnerEvent, &s)
+	}
+	return s
+}
+
+// addressedToBot reports whether a dropped event was aimed at the bot (a
+// mention or a human DM), which is when a silent drop would surprise the
+// sender. Ambient channel chatter and bot echoes stay at debug level.
+func (s strictEventSummary) addressedToBot(bot string) bool {
+	if s.BotID != "" || (bot != "" && s.User == bot) {
+		return false
+	}
+	return s.Type == "app_mention" || (s.Type == "message" && s.ChannelType == "im")
+}
+
+func logStrictDrop(data slackevents.EventsAPIEvent, bot, reason string) {
+	s := summarizeStrictEvent(data)
+	level := slog.LevelDebug
+	if s.addressedToBot(bot) {
+		level = slog.LevelInfo
+	}
+	kind := s.Type
+	if s.Type == "message" && s.ChannelType != "" {
+		kind = s.Type + ":" + s.ChannelType
+	}
+	attrs := []any{"reason", reason, "kind", kind, "channel", s.Channel, "user", s.User}
+	if s.Subtype != "" {
+		attrs = append(attrs, "subtype", s.Subtype)
+	}
+	slog.Log(context.Background(), level, "slack: strict policy dropped event", attrs...)
 }
