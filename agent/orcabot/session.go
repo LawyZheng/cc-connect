@@ -13,6 +13,9 @@ import (
 	"github.com/google/uuid"
 )
 
+// verifiedFinalResponseWait bounds submission and reconciliation for one session turn.
+const verifiedFinalResponseWait = 3600 * time.Second
+
 // sessionAgent uses the Engine's standard transport and reply routing. The
 // legacy bound agent remains a separate concrete type selected by old configs.
 type sessionAgent struct {
@@ -166,7 +169,7 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 	if !s.Alive() {
 		return context.Canceled
 	}
-	turnCtx, stop := context.WithTimeout(s.ctx, 3*time.Minute)
+	turnCtx, stop := context.WithTimeout(s.ctx, verifiedFinalResponseWait)
 	defer stop()
 	a.mu.Lock()
 	pending := a.pending

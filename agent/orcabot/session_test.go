@@ -280,3 +280,98 @@ func TestOrcaSlackLocatorPreservesPromptLimit(t *testing.T) {
 		t.Fatalf("request at the byte limit should be delivered intact, got sends=%d error=%v", sends, err)
 	}
 }
+
+func TestVerifiedFinalWaitDeadlineAndPendingReconciliation(t *testing.T) {
+	a := newSessionAgent(&Agent{binding: binding{Chat: "verified-final-deadline"}})
+	t.Cleanup(func() { _ = a.Stop() })
+
+	firstParent, cancelFirst := context.WithCancel(context.Background())
+	defer cancelFirst()
+	var firstID, secondID string
+	var firstDeadline, nextParentDeadline time.Time
+	firstFinalCalls := 0
+	var actions []string
+	a.backend.call = func(ctx context.Context, op operation) (helperResult, error) {
+		if op.Action == "probe" {
+			return helperResult{Status: "ready"}, nil
+		}
+		actions = append(actions, op.Action)
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatalf("%s did not receive a deadline", op.Action)
+		}
+		if !nextParentDeadline.IsZero() && !deadline.Equal(nextParentDeadline) {
+			t.Fatal("a shorter parent deadline did not bound reconciliation and the next turn")
+		}
+		switch op.Action {
+		case "send":
+			switch op.Text {
+			case "first":
+				firstID = op.ID
+				firstDeadline = deadline
+				if remaining := time.Until(deadline); remaining < 3595*time.Second || remaining > 3600*time.Second {
+					t.Fatalf("first turn got %v remaining, want a 3600-second budget", remaining)
+				}
+			case "second":
+				secondID = op.ID
+				if secondID == firstID {
+					t.Fatal("new request reused the previous admission ID")
+				}
+			default:
+				t.Fatalf("unexpected submitted text %q", op.Text)
+			}
+			return helperResult{Status: "accepted"}, nil
+		case "final":
+			if op.ID == firstID {
+				firstFinalCalls++
+				if firstFinalCalls == 1 {
+					if !deadline.Equal(firstDeadline) {
+						t.Fatal("verified-final polling did not inherit the original turn deadline")
+					}
+					cancelFirst()
+					return helperResult{}, ctx.Err()
+				}
+				return helperResult{Status: "proved", Text: "first answer"}, nil
+			}
+			if op.ID != secondID {
+				t.Fatal("verified-final polling lost the admission ID")
+			}
+			return helperResult{Status: "proved", Text: "second answer"}, nil
+		default:
+			t.Fatalf("unexpected helper operation %q", op.Action)
+			return helperResult{}, nil
+		}
+	}
+
+	first, err := a.StartSession(firstParent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if err := first.Send("first", nil, nil); err == nil || first.Alive() {
+		t.Fatalf("cancelled turn returned %v, alive=%v", err, first.Alive())
+	}
+
+	secondParent, cancelSecond := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelSecond()
+	nextParentDeadline, _ = secondParent.Deadline()
+	second, err := a.StartSession(secondParent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := second.Send("second", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(actions, ","); got != "send,final,final,send,final" {
+		t.Fatalf("unexpected send and reconciliation sequence: %s", got)
+	}
+	select {
+	case event := <-second.Events():
+		if event.Type != core.EventResult || !event.Done || event.Content != "second answer" {
+			t.Fatalf("new lease received the wrong final: %+v", event)
+		}
+	default:
+		t.Fatal("new lease did not receive its verified final")
+	}
+}
