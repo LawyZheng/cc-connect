@@ -16,6 +16,12 @@ import (
 // verifiedFinalResponseWait bounds submission and reconciliation for one session turn.
 const verifiedFinalResponseWait = 3600 * time.Second
 
+const sameTurnGuidance = "\n\nOrcaBot request guidance: Complete the work in this admitted turn. Do not end with an acknowledgment while required work remains. " +
+	"If an independent worker is needed, never queue it into this busy chat. Keep its exact Run, task and dispatch IDs. " +
+	"Use at most one foreground `orca orchestration check --wait --run <run-id> --timeout-ms 25000 --types worker_done,escalation,question` as the authorized consumer of your own Run. " +
+	"If needed, use bounded exact worker-show and Run inbox readback. Verify the matching result before writing one complete final answer. " +
+	"If required work cannot finish within the bound, give one truthful final explaining the blocker, cancellation or failure."
+
 // sessionAgent uses the Engine's standard transport and reply routing. The
 // legacy bound agent remains a separate concrete type selected by old configs.
 type sessionAgent struct {
@@ -193,6 +199,11 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 		if len(turn.request.Text) > maxText {
 			return errors.New("orcabot: prompt exceeds the workspace export limit")
 		}
+	}
+	// Keep the original input and export instruction intact even when the
+	// optional guidance cannot fit the existing byte limit.
+	if len(turn.request.Text)+len(sameTurnGuidance) <= maxText {
+		turn.request.Text += sameTurnGuidance
 	}
 	var prepared operation
 	if len(media) != 0 {

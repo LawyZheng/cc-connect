@@ -3,10 +3,13 @@
 package orcabot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"os/exec"
 	"strings"
 	"sync"
@@ -28,6 +31,7 @@ func TestNormalAgentLifecycle(t *testing.T) {
 	a := raw.(*sessionAgent)
 	t.Cleanup(func() { _ = a.Stop() })
 	var firstID string
+	var replaySeen bool
 	waiting := make(chan struct{})
 	cancelled := make(chan struct{})
 	var signals sync.Once
@@ -38,10 +42,16 @@ func TestNormalAgentLifecycle(t *testing.T) {
 		case "send":
 			if firstID == "" {
 				firstID = op.ID
+				if firstID == "" || op.Replay || op.Text != "one"+sameTurnGuidance {
+					t.Error("unexpected first admission")
+				}
 				return helperResult{}, errors.New("lost admission")
 			}
-			if op.Text == "one" && (!op.Replay || op.ID != firstID) {
-				t.Error("first request was not reconciled by its original ID")
+			if !replaySeen {
+				replaySeen = true
+				if !op.Replay || op.ID != firstID || op.Text != "one"+sameTurnGuidance {
+					t.Error("first request was not replayed with its original ID and guided text")
+				}
 			}
 			return helperResult{Status: "accepted", Admission: json.RawMessage(`{}`)}, nil
 		case "final":
@@ -147,7 +157,8 @@ run(request, fake(multiAssistantPage(), "own", request.id))
 				case "probe":
 					return helperResult{Status: "ready"}, nil
 				case "send", "media_prepare":
-					if req.Text != locator+"\n"+current || (req.Action == "media_prepare") != media {
+					assertSameTurnGuidance(t, req.Text, locator+"\n"+current)
+					if (req.Action == "media_prepare") != media {
 						t.Error("request content or submission path changed")
 					}
 					receipt := json.RawMessage(fmt.Sprintf(`{"kind":"chat","v":1,"requestId":%q,"orcaSessionId":"chat",
@@ -305,14 +316,16 @@ func TestVerifiedFinalWaitDeadlineAndPendingReconciliation(t *testing.T) {
 		}
 		switch op.Action {
 		case "send":
-			switch op.Text {
-			case "first":
+			switch {
+			case strings.HasPrefix(op.Text, "first"):
+				assertSameTurnGuidance(t, op.Text, "first")
 				firstID = op.ID
 				firstDeadline = deadline
 				if remaining := time.Until(deadline); remaining < 3595*time.Second || remaining > 3600*time.Second {
 					t.Fatalf("first turn got %v remaining, want a 3600-second budget", remaining)
 				}
-			case "second":
+			case strings.HasPrefix(op.Text, "second"):
+				assertSameTurnGuidance(t, op.Text, "second")
 				secondID = op.ID
 				if secondID == firstID {
 					t.Fatal("new request reused the previous admission ID")
@@ -373,5 +386,149 @@ func TestVerifiedFinalWaitDeadlineAndPendingReconciliation(t *testing.T) {
 		}
 	default:
 		t.Fatal("new lease did not receive its verified final")
+	}
+}
+
+func assertSameTurnGuidance(t *testing.T, got, original string) {
+	t.Helper()
+	const label = "\n\nOrcaBot request guidance: "
+	suffix, ok := strings.CutPrefix(got, original+label)
+	if !ok || strings.Count(got, label) != 1 {
+		t.Errorf("operation should preserve original text and append guidance once")
+		return
+	}
+	for _, want := range []string{"admitted turn", "acknowledgment", "exact", "dispatch", "orchestration check --wait", "worker-show", "one complete final"} {
+		if !strings.Contains(suffix, want) {
+			t.Errorf("guidance missing %q", want)
+		}
+	}
+}
+
+func TestSameTurnGuidanceAdmission(t *testing.T) {
+	const locator = "Slack source: channel_id=CTEST thread_ts=1.2 message_ts=1.3\n"
+	const export = "\n\nIf this request calls for a text file, create it in the workspace root with your write_file tool, using only the filename cc-output-%s.txt."
+	for _, tc := range []struct {
+		name, prompt                         string
+		media, workspace, guidance, rejected bool
+	}{
+		{name: "plain", prompt: "Answer the question", guidance: true},
+		{name: "routed", prompt: locator + "Answer the question", guidance: true},
+		{name: "whitespace media only", prompt: " \t\n", media: true, guidance: true},
+		{name: "media without text", media: true, guidance: true},
+		{name: "guidance fits exactly", prompt: strings.Repeat("x", maxText-len(sameTurnGuidance)), guidance: true},
+		{name: "guidance misses by one", prompt: strings.Repeat("x", maxText-len(sameTurnGuidance)+1)},
+		{name: "exact UTF8", prompt: strings.Repeat("文", 1000)},
+		{name: "near limit", prompt: strings.Repeat("x", maxText-1), media: true},
+		{name: "over limit", prompt: strings.Repeat("文", 1001), rejected: true},
+		{name: "whitespace without media", prompt: " \n", rejected: true},
+		{name: "export and media", prompt: locator + "Make a file", media: true, workspace: true, guidance: true},
+		{name: "export exact limit", prompt: strings.Repeat("x", maxText-len(fmt.Sprintf(export, strings.Repeat("x", 36)))), workspace: true},
+		{name: "export overflow", prompt: strings.Repeat("x", maxText), workspace: true, rejected: true},
+		{name: "replay", prompt: "Retry with the same admission", guidance: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newSessionAgent(&Agent{binding: binding{Chat: "fixture"}})
+			t.Cleanup(func() { _ = a.Stop() })
+			if tc.workspace {
+				a.backend.exportWorkspace = "folder:fixture"
+			}
+			var files []core.FileAttachment
+			var images []core.ImageAttachment
+			var picture bytes.Buffer
+			if tc.media {
+				if err := png.Encode(&picture, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+					t.Fatal(err)
+				}
+				images = []core.ImageAttachment{{Data: picture.Bytes()}}
+				files = []core.FileAttachment{{FileName: "subject.txt", Data: []byte("sample")}}
+			}
+			var lease core.AgentSession
+			var submitted operation
+			sends, mediaSends := 0, 0
+			a.backend.call = func(_ context.Context, op operation) (helperResult, error) {
+				switch op.Action {
+				case "probe":
+					return helperResult{Status: "ready"}, nil
+				case "export_prepare":
+					return helperResult{Status: "export_ready", ExportIdentity: "fixture-export"}, nil
+				case "send", "media_prepare":
+					sends++
+					original := tc.prompt
+					if tc.workspace {
+						original += fmt.Sprintf(export, op.ID)
+						if op.ExportIdentity != "fixture-export" {
+							t.Error("export identity lost")
+						}
+					}
+					if tc.guidance {
+						assertSameTurnGuidance(t, op.Text, original)
+					} else if op.Text != original {
+						t.Error("near-limit outbound text changed")
+					}
+					if len(op.Text) > maxText {
+						t.Error("outbound text exceeded byte limit")
+					}
+					if tc.media {
+						if op.Action != "media_prepare" || len(op.Media) != 2 || !op.Media[0].Image || op.Media[0].Name != "attachment-1.png" ||
+							!bytes.Equal(op.Media[0].Data, picture.Bytes()) || op.Media[1].Image ||
+							op.Media[1].Name != "attachment-2.txt" || string(op.Media[1].Data) != "sample" {
+							t.Errorf("wrong media operation: %+v", op)
+						}
+						return helperResult{Status: "prepared", Admission: json.RawMessage("{\"fixture\":true}")}, nil
+					}
+					if tc.name == "replay" && sends == 1 {
+						submitted = op
+						return helperResult{}, errors.New("fixture lost response")
+					}
+					if tc.name == "replay" && (!op.Replay || op.ID != submitted.ID || op.Text != submitted.Text) {
+						t.Error("replay changed its admission text or identity")
+					}
+					return helperResult{Status: "accepted"}, nil
+				case "media_send":
+					mediaSends++
+					if !op.Structured || string(op.Admission) != "{\"fixture\":true}" {
+						t.Error("media admission changed")
+					}
+					return helperResult{}, nil
+				case "final":
+					select {
+					case <-lease.Events():
+						t.Error("output before verified final")
+					default:
+					}
+					return helperResult{Status: "proved", Text: "verified"}, nil
+				default:
+					t.Fatalf("unexpected operation %q", op.Action)
+					return helperResult{}, nil
+				}
+			}
+			var err error
+			lease, err = a.StartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = lease.Send(tc.prompt, images, files)
+			if tc.rejected {
+				if err == nil || sends != 0 {
+					t.Fatalf("invalid input: sends=%d, error=%v", sends, err)
+				}
+				return
+			}
+			wantSends := 1
+			if tc.name == "replay" {
+				wantSends = 2
+			}
+			if err != nil || sends != wantSends || (mediaSends == 1) != tc.media {
+				t.Fatalf("admission: sends=%d, media sends=%d, error=%v", sends, mediaSends, err)
+			}
+			select {
+			case result := <-lease.Events():
+				if result.Content != "verified" || !result.Done {
+					t.Fatalf("unexpected result: %+v", result)
+				}
+			default:
+				t.Fatal("missing verified final")
+			}
+		})
 	}
 }
