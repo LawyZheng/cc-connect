@@ -373,3 +373,115 @@ func TestRuntimeProofRanksShareableCandidatesWithReadOnlyHome(t *testing.T) {
 		t.Fatalf("rank fixture: %v\n%s", err, out)
 	}
 }
+
+func TestRuntimeProofSharedChat(t *testing.T) {
+	const script = runtimeProofFixture + `
+(async () => {
+  const request = {...op, Chat:"home", sharedChat:"chat"};
+  const home = {id:"home", home:true, closed:false};
+  const side = {id:"chat", home:false, closed:false};
+  const send = await run({...request, action:"send", text:"长".repeat(3200)}, {
+    ensureOrchestrationContractCompatible: async () => ({capabilities:[
+      require("/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/shared/orchestration/orchestration-runtime-capabilities.js").ORCHESTRATION_REPLAY_ONLY_RETRY_RUNTIME_CAPABILITY
+    ]}),
+    call: async (method, params, options) => {
+      if (method === "bots.chats") return {ok:true, result:{chats:[home,side]}};
+      a.equal(method,"agent.send");
+      a.deepEqual(params,{id:"orca_session_id:chat",text:"长".repeat(3200)});
+      a.equal(options.orchestrationRequestId,id);
+      return {ok:true,result:{status:"accepted",receipt:op.admission}};
+    }
+  });
+  a.equal(send.admission.orcaSessionId,"chat");
+  const waited = await run({...request, action:"shared_wait"}, {
+    call: async (method, params) => {
+      if (method === "bots.chats") return {ok:true, result:{chats:[home,side]}};
+      a.equal(method,"agent.wait");
+      a.equal(params.requestId,id);
+      return {ok:true,result:{requestId:id,orcaSessionId:"chat",status:"done",turn:"own",outcome:"success"}};
+    }
+  });
+  a.equal(waited.status,"settled");
+  for (const [roster, proved] of [
+    [[home, side], true],
+    [[home], false],
+    [[home, {...side, home:true}], false],
+    [[home, {...side, closed:true}], false],
+    [[home, {...side, homeOf:"other"}], false],
+    [[home, side, side], false],
+  ]) {
+    const downstream = fake(page);
+    const calls = [];
+    const client = {call: async (method, params) => {
+      calls.push(method);
+      if (method === "bots.chats") return {ok:true,result:{chats:roster}};
+      if (method === "agentSession.history") a.equal(params.sessionId, "chat");
+      return downstream.call(method);
+    }};
+    if (proved) a.equal((await run(request, client)).text, "bound");
+    else {
+      await a.rejects(run(request, client));
+      a.deepEqual(calls, ["bots.chats"]);
+    }
+  }
+})().catch(err => {console.error(err);process.exitCode=1});
+`
+	command := exec.Command(electron, "-e", script, writeProofTestHelper(t))
+	command.Env = []string{"ELECTRON_RUN_AS_NODE=1"}
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("shared chat proof: %v: %s", err, out)
+	}
+}
+
+func TestSharedWaitUnprovenHoldsDeliveryAndExecution(t *testing.T) {
+	const script = runtimeProofFixture + `
+const {runHelperOperation} = require(process.argv[1]);
+(async () => {
+  const request = {...op, Chat:"home", sharedChat:"chat"};
+  const send = {...request, action:"send", text:"exact original"};
+  const withoutTransport = await runHelperOperation(send, {
+    call: async () => { throw Error("fixture preflight failed"); }
+  });
+  a.deepEqual(withoutTransport,{status:"held",reason:"send_not_started"});
+  await a.rejects(runHelperOperation(send,{
+    ensureOrchestrationContractCompatible: async () => ({capabilities:[
+      require("/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/shared/orchestration/orchestration-runtime-capabilities.js").ORCHESTRATION_REPLAY_ONLY_RETRY_RUNTIME_CAPABILITY
+    ]}),
+    call: async (method) => {
+      if (method==="bots.chats") return {ok:true,result:{chats:[
+        {id:"home",home:true,closed:false},{id:"chat",home:false,closed:false}
+      ]}};
+      a.equal(method,"agent.send");
+      throw Error("send may have reached host");
+    }
+  }));
+  for (const [wait, expected] of [
+    [{status:"fenced",reason:"context_replaced"}, "blocked"],
+    [{status:"done",turn:"own",outcome:"success",orcaSessionId:"wrong-chat"}, "blocked"],
+    [{status:"timed_out",stage:"turn_running"}, "pending"],
+    [{status:"refused",reason:"send_refused",orcaSessionId:undefined}, "settled"],
+    [{status:"refused",reason:"rejected_before_turn"}, "settled"],
+    [{status:"done",turn:"own",outcome:"cancellation"}, "settled"],
+    ...["session_replaced","edited","removed","superseded","admission_mismatch","receipt_unavailable"]
+      .map(reason => [{status:"unproven",reason}, "blocked"]),
+  ]) {
+    for (const action of ["final","shared_wait"]) {
+      const calls = [];
+      const result = await run({...request,action}, {call:async (method) => {
+        calls.push(method);
+        return {ok:true,result:method==="bots.chats"
+          ? {chats:[{id:"home",home:true,closed:false},{id:"chat",home:false,closed:false}]}
+          : {requestId:id,orcaSessionId:"chat",...wait}};
+      }});
+      a.equal(result.status,expected==="settled" && action==="final" ? "held" : expected);
+      a.deepEqual(calls,["bots.chats","agent.wait"]);
+    }
+  }
+})().catch(err => {console.error(err);process.exitCode=1});
+`
+	command := exec.Command(electron, "-e", script, writeProofTestHelper(t))
+	command.Env = []string{"ELECTRON_RUN_AS_NODE=1"}
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("shared ambiguous wait: %v: %s", err, out)
+	}
+}

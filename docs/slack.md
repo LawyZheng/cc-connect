@@ -342,7 +342,7 @@ routes. Delegated mentions carry verified sender attribution, use no
 conversation retrieval or owner tools, and accept no attachments or
 commands. Ordinary composer rich-text blocks can accompany the plain-text
 event, but the responder uses only the event's text. Interactive blocks are
-rejected. Delegated mentions do not follow or unfollow threads. App mentions are
+rejected. Delegated mentions do not follow or unfollow threads. For the opt-in OrcaBot responder described below, delegated mentions use the dedicated shared Bot chat pool and its existing tools. App mentions are
 limited to one accepted mention per thread in two hours, including
 across restart.
 
@@ -397,6 +397,59 @@ requires the response to identify that model. It takes a minimal subprocess envi
 redirects, retries and dotenv access. The two transports are mutually
 exclusive. Verify the intended profile, provider, and model before activating
 a real workspace.
+
+### Existing Orca Bot tools for shared replies
+
+For standard-mode OrcaBot, configure a shared chat pool in place of the model
+and provider options. Keep the existing strict policy and private follow database.
+
+```toml
+thread_follow = true
+thread_follow_database = "/absolute/private/path/slack-follow.db"
+thread_follow_bot_chats = [
+    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+]
+```
+
+Provide 1 to 32 distinct existing open non-Home chats of the configured Bot.
+Dedicate them to the shared internal Slack audience and verify their effective
+runtime, model and tools before use. The pool covers all eligible internal
+channels under the existing policy, including newly eligible channels. Slack
+Connect channels and channels with unverified sharing metadata are excluded.
+
+Each usable chat runs one native request at a time. Independent roots can use
+any free chat, even within one channel. Requests wait when all usable slots
+are busy. A slot with an uncertain prior turn stays fenced until its own
+execution can be reconciled. Later work for the same root cannot bypass that
+guard on another chat. Other roots can use free slots. Slack keeps FIFO order
+within each root, and owner mentions and Home DMs follow their existing
+routes outside the pool.
+
+A pooled chat retains native conversation history across eligible channels.
+Use this mode only when the readers of all eligible channels can share that
+context. Keep private owner conversations in Home or other chats outside
+the pool.
+
+Shared requests can include up to three confirmed question-and-answer pairs
+from the same Slack thread, including the visibly posted seed. Current text
+gets priority within the 24 KiB encoded prompt budget. An oversized encoded
+request gets a notice in the originating thread. Transient final-read failures
+get bounded retries. After an uncertain send or cancelled wait, later requests
+on that chat reconcile the original request before another submission. A
+proven refusal before native submission clears the guard. Missing receipts
+and fences that leave prior execution unproved keep the chat held. This
+pending-request guard lives in the running process.
+
+The Bot receives the verified requester and source separately from the quoted
+message. The adapter uses the selected chat's existing Bot tools and soft
+rules. It asks the Bot to open a native Needs you Item before sensitive reads
+or writes and return a waiting notice for the original thread. Ordinary
+permitted actions can complete in the same turn. The adapter publishes only
+the journal-proved initial answer. Owner approval, actual tool execution and
+continued operation of the configured chat require live qualification.
+Deferred Slack delivery after approval is separate from the initial answer.
+Unfollow suppresses a pending reply and stops future admissions.
 
 An owner mention in an eligible internal channel keeps its tool-capable agent
 route. The platform captures the verified terminal text, posts it once in the

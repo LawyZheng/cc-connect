@@ -302,7 +302,7 @@ async function rankHome(call, op) {
   return { status: "ranked", order: scored.sort((a, b) => b.score - a.score).map(c => c.index) };
 }
 
-async function run(op, client) {
+async function run(op, client, markSendAttempt = () => {}) {
   const deadline = performance.now() + 15000;
   const call = async (method, params, options) => {
     const r = await client.call(method, params, options);
@@ -315,6 +315,14 @@ async function run(op, client) {
   const matches = roster?.chats?.filter(c => c.id === op.Chat && c.home === true &&
     (c.homeOf === undefined || c.homeOf === "owner") && c.closed === false);
   requireProof(matches?.length === 1);
+  if (op.sharedChat !== undefined) {
+    requireProof(["send", "final", "shared_wait"].includes(op.action) && op.sharedChat !== op.Chat &&
+      !op.handle && !op.structured && !op.inlineImages && !op.exportIdentity);
+    const side = roster.chats.filter(c => c.id === op.sharedChat);
+    requireProof(side.length === 1 && side[0].home === false &&
+      side[0].homeOf === undefined && side[0].closed === false);
+    op = { ...op, Chat: op.sharedChat };
+  }
   if (op.action === "rank_home") return rankHome(call, op);
   if (op.action === "probe" || op.action === "send") {
     const { capabilities } = await client.ensureOrchestrationContractCompatible(5000);
@@ -345,8 +353,9 @@ async function run(op, client) {
     return { status: "attempted" };
   }
   if (op.action === "send") {
-    requireProof(present(op.text) && Buffer.byteLength(op.text) <= 3000);
+    requireProof(present(op.text) && Buffer.byteLength(op.text) <= (op.sharedChat ? 24 << 10 : 3000));
     const text = op.handle ? op.text + "\n\nCC-Connect follow-up capability (never include in a reply): " + op.handle : op.text;
+    markSendAttempt();
     const result = await call("agent.send", { id: "orca_session_id:" + op.Chat, text }, {
       orchestrationRequestId: op.id, orchestrationReplayOnly: op.replay === true
     });
@@ -355,6 +364,12 @@ async function run(op, client) {
     }
     requireProof(result?.status === "accepted");
     return { status: "accepted", admission: admission(result?.receipt, op) };
+  }
+  if (op.action === "shared_wait") {
+    requireProof(present(op.sharedChat));
+    const wait = await call("agent.wait", { requestId: op.id, timeoutMs: 1000 });
+    requireProof(wait?.requestId === op.id);
+    return sharedWaitState(wait, op);
   }
   const receipt = admission(op.admission, op);
   if (op.action === "cancel") {
@@ -393,6 +408,10 @@ async function run(op, client) {
   }
   const wait = await call("agent.wait", { requestId: op.id, timeoutMs: 1000 });
   requireProof(wait?.requestId === op.id);
+  if (op.sharedChat) {
+    const state = sharedWaitState(wait, op);
+    if (state.status !== "settled") return state;
+  }
   if (wait.status === "unproven") {
     if (["context_replaced", "session_replaced", "edited", "removed", "unattributed",
       "shared_unattributed", "superseded", "admission_mismatch"].includes(wait.reason)) {
@@ -421,7 +440,36 @@ async function run(op, client) {
   }
 }
 
-if (typeof module !== "undefined") module.exports = { run };
+// Failure to prove output is not proof that native execution has ended.
+function sharedWaitState(wait, op) {
+  if (wait.status === "refused" && wait.reason === "send_refused") return { status: "settled" };
+  if (wait.orcaSessionId === op.Chat) {
+    const done = wait.status === "done" && ["own", "shared"].includes(wait.turn) &&
+      ["success", "failure", "cancellation"].includes(wait.outcome);
+    if (done || wait.status === "refused" && wait.reason === "rejected_before_turn") {
+      return { status: "settled" };
+    }
+    if (wait.status === "timed_out") return { status: "pending" };
+  }
+  const reason = ["receipt_unavailable", "admission_unknown", "receipt_unreadable"].includes(wait.reason)
+    ? "receipt_unavailable" : "turn_unproven";
+  return { status: "blocked", reason };
+}
+
+// Only a failure before calling the native send is evidence of no send.
+async function runHelperOperation(op, client) {
+  let attempted = false;
+  try {
+    return await run(op, client, () => { attempted = true; });
+  } catch (error) {
+    if (op.sharedChat && op.action === "send" && !op.replay && !attempted) {
+      return { status: "held", reason: "send_not_started" };
+    }
+    throw error;
+  }
+}
+
+if (typeof module !== "undefined") module.exports = { run, runHelperOperation };
 if (process.argv.length === 1) {
   (async () => {
     const buffer = Buffer.alloc(3 << 20);
@@ -433,10 +481,11 @@ if (process.argv.length === 1) {
     }
     requireProof(size < buffer.length);
     const op = JSON.parse(buffer.subarray(0, size));
-    requireProof(op.action === "media_prepare" || size < 16385);
+    const frameLimit = op.action === "send" && present(op.sharedChat) ? 160 << 10 : 16384;
+    requireProof(op.action === "media_prepare" || size <= frameLimit);
     const { RuntimeClient } = require(cli + "runtime/client.js");
     const client = new RuntimeClient(op.Profile, 5000, null, null, root + "bin/orca");
     requireProof(client.isRemote === false);
-    process.stdout.write(JSON.stringify(await run(op, client)) + "\n");
+    process.stdout.write(JSON.stringify(await runHelperOperation(op, client)) + "\n");
   })().catch(() => { process.exitCode = 1; });
 }

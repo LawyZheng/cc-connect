@@ -26,13 +26,16 @@ const sameTurnGuidance = "\n\nOrcaBot request guidance: Complete the work in thi
 // sessionAgent uses the Engine's standard transport and reply routing. The
 // legacy bound agent remains a separate concrete type selected by old configs.
 type sessionAgent struct {
-	backend *Agent
-	ctx     context.Context
-	stop    context.CancelFunc
-	next    chan struct{}
-	mu      sync.Mutex
-	claimed bool
-	pending *sessionTurn // survives an interrupted local lease until reconciled
+	backend       *Agent
+	ctx           context.Context
+	stop          context.CancelFunc
+	next          chan struct{}
+	mu            sync.Mutex
+	claimed       bool
+	pending       *sessionTurn // survives an interrupted local lease until reconciled
+	shared        map[string]*sharedChat
+	sharedChanged chan struct{}
+	sharedActive  sync.WaitGroup
 }
 
 type sessionTurn struct {
@@ -115,11 +118,17 @@ func (a *sessionAgent) ListSessions(ctx context.Context) ([]core.AgentSessionInf
 }
 
 func (a *sessionAgent) Stop() error {
+	a.mu.Lock()
 	a.stop()
+	a.mu.Unlock()
+	a.sharedActive.Wait()
 	a.next <- struct{}{} // Wait for the one active helper sequence to exit.
 	defer func() { <-a.next }()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	for chat := range a.shared {
+		boundChats.CompareAndDelete(chat, a)
+	}
 	if a.claimed {
 		boundChats.CompareAndDelete(a.backend.Chat, a)
 		a.claimed = false

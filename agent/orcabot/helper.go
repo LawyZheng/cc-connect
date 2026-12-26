@@ -21,6 +21,7 @@ const electron = "/Applications/Orca.app/Contents/MacOS/Orca"
 var helper string
 
 type operation struct {
+	SharedChat     string          `json:"sharedChat,omitempty"`
 	Candidates     []string        `json:"candidates,omitempty"`
 	Action         string          `json:"action"`
 	ID             string          `json:"id,omitempty"`
@@ -64,10 +65,16 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, error) {
+	notStarted := func(err error) (helperResult, error) {
+		if op.SharedChat != "" && op.Action == "send" && !op.Replay {
+			return helperResult{Status: "held", Reason: "send_not_started"}, nil
+		}
+		return helperResult{}, err
+	}
 	if a.Profile != "" {
 		current, err := profileIdentity(a.profile)
 		if err != nil || current != a.Profile {
-			return helperResult{}, errors.New("orcabot: local profile identity changed")
+			return notStarted(errors.New("orcabot: local profile identity changed"))
 		}
 	}
 	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
@@ -77,7 +84,7 @@ func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, e
 		Profile, Bot, Chat, ExportWorkspace string
 	}{op, a.profile, a.Bot, a.Chat, a.exportWorkspace})
 	if err != nil {
-		return helperResult{}, errors.New("orcabot: invalid helper request")
+		return notStarted(errors.New("orcabot: invalid helper request"))
 	}
 	cmd := exec.CommandContext(ctx, electron, "-e", helper)
 	cmd.Env = []string{"ELECTRON_RUN_AS_NODE=1", "HOME=" + os.Getenv("HOME"), "PATH=/usr/bin:/bin"}
@@ -100,7 +107,13 @@ func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, e
 	}
 	cmd.Stdout = &out
 	var result helperResult
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return notStarted(ctx.Err())
+		}
+		return notStarted(errors.New("orcabot: authenticated helper unavailable"))
+	}
+	if err := cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
 			return helperResult{}, ctx.Err()
 		}
@@ -127,13 +140,15 @@ func validResult(action string, r helperResult) bool {
 	switch action {
 	case "rank_home":
 		return r.Status == "ranked" && len(r.Order) > 0 && r.Text == ""
+	case "shared_wait":
+		return r.Status == "pending" || r.Status == "settled" || sharedWaitBlocked(r)
 	case "probe":
 		return r.Status == "ready"
 	case "cancel":
 		return r.Status == "cancelled" || r.Status == "not_cancelled"
 	case "send":
 		return (r.Status == "accepted" && len(r.Admission) > 0) ||
-			(r.Status == "held" && r.Reason == "send_refused")
+			(r.Status == "held" && (r.Reason == "send_refused" || r.Reason == "send_not_started"))
 	case "export_prepare":
 		return r.Status == "export_ready" && r.ExportIdentity != ""
 	case "media_prepare":
@@ -144,6 +159,8 @@ func validResult(action string, r helperResult) bool {
 		switch r.Status {
 		case "pending":
 			return true
+		case "blocked":
+			return sharedWaitBlocked(r)
 		case "proved":
 			return (r.Text != "" || len(r.Images) != 0 || len(r.File) != 0) && r.Proof.ProviderItemID != "" && r.Proof.HandoverOperation != "" &&
 				r.Proof.Turn != "" && r.Proof.Final != "" && r.Proof.Fence >= 0 && r.Proof.AcceptedSequence >= 0
@@ -155,4 +172,8 @@ func validResult(action string, r helperResult) bool {
 		}
 	}
 	return false
+}
+
+func sharedWaitBlocked(r helperResult) bool {
+	return r.Status == "blocked" && (r.Reason == "receipt_unavailable" || r.Reason == "turn_unproven")
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/google/uuid"
 	slackapi "github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 )
@@ -25,6 +26,7 @@ type followConfig struct {
 	enabled                     bool
 	database, completion, model string
 	hermes                      *followHermesConfig
+	sharedChats                 []string
 }
 
 func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfig, error) {
@@ -37,7 +39,7 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 		if policy == nil || len(policy.guests) == 0 && policy.senderApp == "" {
 			return nil, nil
 		}
-		if opts["thread_follow_model_url"] == nil && opts["thread_follow_hermes_provider"] == nil {
+		if opts["thread_follow_model_url"] == nil && opts["thread_follow_hermes_provider"] == nil && opts["thread_follow_bot_chats"] == nil {
 			// Keep owner routing available while delegated senders fail closed.
 			return nil, nil
 		}
@@ -52,8 +54,41 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 	if err != nil {
 		return nil, err
 	}
-	if !filepath.IsAbs(path) || strings.TrimSpace(model) == "" {
-		return nil, errors.New("slack: thread_follow requires an absolute database path and a model name")
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("slack: thread_follow requires an absolute database path")
+	}
+	if raw, exists := opts["thread_follow_bot_chats"]; exists {
+		if hermes != nil || base != "" || model != "" {
+			return nil, errors.New("slack: select only one thread follow responder")
+		}
+		var chats []string
+		switch values := raw.(type) {
+		case []any:
+			for _, value := range values {
+				chat, ok := value.(string)
+				if !ok {
+					return nil, errors.New("slack: thread_follow_bot_chats entries must be UUID strings")
+				}
+				chats = append(chats, chat)
+			}
+		case []string:
+			chats = slices.Clone(values)
+		}
+		if len(chats) == 0 || len(chats) > 32 {
+			return nil, errors.New("slack: thread_follow_bot_chats requires a list of 1 to 32 chat UUIDs")
+		}
+		used := make(map[string]bool, len(chats))
+		for _, chat := range chats {
+			id, err := uuid.Parse(chat)
+			if err != nil || id.String() != chat || used[chat] {
+				return nil, errors.New("slack: invalid or duplicate thread follow chat UUID")
+			}
+			used[chat] = true
+		}
+		return &followConfig{enabled: enabled, database: path, sharedChats: chats}, nil
+	}
+	if strings.TrimSpace(model) == "" {
+		return nil, errors.New("slack: thread follow requires a model name")
 	}
 	var completion string
 	if hermes == nil {
@@ -66,7 +101,7 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 	} else if base != "" {
 		return nil, errors.New("slack: select only one thread follow inference transport")
 	}
-	return &followConfig{enabled, path, completion, model, hermes}, nil
+	return &followConfig{enabled: enabled, database: path, completion: completion, model: model, hermes: hermes}, nil
 }
 
 type followRoot struct{ channel, thread string }
@@ -304,8 +339,9 @@ func (r *followRuntime) admit(input followInput) error {
 	o, text, seed := input.origin, input.text, input.seed
 	ctx, cancel := context.WithTimeout(r.ctx, 2500*time.Millisecond)
 	defer cancel()
+	shared := len(r.platform.followConfig.sharedChats) > 0
 	if input.delegated != nil {
-		ok, err := r.allowedChannel(ctx, o, false)
+		ok, err := r.allowedChannel(ctx, o, shared)
 		if err != nil || !ok {
 			return err
 		}
@@ -423,7 +459,9 @@ func (r *followRuntime) respond(turn followTurn) {
 		gate.Unlock()
 	}()
 	check, done := context.WithTimeout(ctx, 4*time.Second)
-	channel, channelErr := r.allowedChannel(check, o, turn.delegated == nil)
+	// Tool-capable chat bindings must stay internal even for delegated mentions.
+	internal := turn.delegated == nil || len(r.platform.followConfig.sharedChats) > 0
+	channel, channelErr := r.allowedChannel(check, o, internal)
 	var actor bool
 	var actorErr error
 	if turn.delegated == nil {
@@ -436,8 +474,41 @@ func (r *followRuntime) respond(turn followTurn) {
 		return
 	}
 	var status, text string
+	var notice bool
 	if turn.seed {
 		status, text, err = r.ownerAnswer(ctx, turn)
+	} else if chats := r.platform.followConfig.sharedChats; len(chats) > 0 {
+		status = "reply"
+		source := core.SharedReplyOrigin{BoundOrigin: o}
+		if turn.delegated != nil {
+			source.SenderApp, source.SenderBot = turn.delegated.app, turn.delegated.botID
+		}
+		var history []core.SharedExchange
+		if turn.delegated == nil {
+			history, err = r.store.sharedThreadHistory(ctx, o)
+			if err != nil {
+				slog.Warn("slack: shared thread context unavailable")
+				return
+			}
+		}
+		text, err = r.platform.sharedReply.SharedAnswer(ctx, chats, source, turn.input, history...)
+		if errors.Is(err, core.ErrSharedInputTooLarge) {
+			slog.Info("slack: shared request exceeded encoded input limit", "input_bytes", len(turn.input))
+			notice, err = true, nil
+			text = core.NewI18n(core.LangEnglish).T(core.MsgSharedInputTooLarge)
+		}
+		switch strings.TrimSpace(text) {
+		case "":
+			if err == nil {
+				err = errors.New("shared reply has no text")
+			}
+		case core.SharedReplySilent:
+			status = "silent"
+		case core.SharedReplyThanks:
+			status = "thanks"
+		case core.SharedReplyInformational:
+			status = "informational"
+		}
 	} else {
 		inference, stop := context.WithTimeout(ctx, 90*time.Second)
 		status, text, err = r.answer(inference, turn)
@@ -456,7 +527,7 @@ func (r *followRuntime) respond(turn followTurn) {
 	if err != nil || !current {
 		return
 	}
-	if ok, err := r.allowedChannel(send, o, turn.delegated == nil); err != nil || !ok {
+	if ok, err := r.allowedChannel(send, o, internal); err != nil || !ok {
 		return
 	}
 	switch status {
@@ -479,7 +550,11 @@ func (r *followRuntime) respond(turn followTurn) {
 		// The post consumed part of the network budget. Give its durable
 		// receipt a separate local settlement budget.
 		commit, done := context.WithTimeout(context.Background(), 3*time.Second)
-		err = r.store.complete(commit, o, text, receipt)
+		if notice {
+			err = r.store.completeFollowPost(commit, o, "", receipt)
+		} else {
+			err = r.store.complete(commit, o, text, receipt)
+		}
 		done()
 		if err != nil {
 			slog.Warn("slack: follow receipt could not be settled")

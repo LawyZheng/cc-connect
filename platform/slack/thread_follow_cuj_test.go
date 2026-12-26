@@ -859,3 +859,170 @@ func TestStrictSenderCompatibilityPinsAuthenticatedBot(t *testing.T) {
 		t.Fatalf("mismatched authenticated bot was accepted: %v", err)
 	}
 }
+
+type sharedFollowAgent struct {
+	*followTestAgent
+	requests chan core.SharedReplyOrigin
+	history  chan []core.SharedExchange
+	answer   func(context.Context, string) (string, error)
+}
+
+func (a *sharedFollowAgent) SharedAnswer(ctx context.Context, chats []string, origin core.SharedReplyOrigin, text string, history ...core.SharedExchange) (string, error) {
+	a.requests <- origin
+	a.history <- history
+	if len(chats) != 2 {
+		return "", fmt.Errorf("unexpected chat capacity %d", len(chats))
+	}
+	if a.answer != nil {
+		return a.answer(ctx, text)
+	}
+	switch text {
+	case "routine status update":
+		return "Fixture completed the routine update.", nil
+	case "oversized encoded request":
+		return "", core.ErrSharedInputTooLarge
+	case "sensitive status update":
+		return "Fixture waiting for explicit owner confirmation.", nil
+	default:
+		return "", fmt.Errorf("unexpected shared request")
+	}
+}
+
+func TestCUJ_S7_SlackSharedBotInitialReplies(t *testing.T) {
+	f := newFollowFixture(t)
+	opts := f.options()
+	delete(opts, "thread_follow_model_url")
+	delete(opts, "thread_follow_model")
+	opts["thread_follow_bot_chats"] = []any{
+		"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+	}
+	opts["mention_sender_app"] = "ASENDER"
+	opts["allow_from"] = "UOWNER,ASENDER"
+	agent := &sharedFollowAgent{
+		followTestAgent: &followTestAgent{prompts: make(chan string, 8)},
+		requests:        make(chan core.SharedReplyOrigin, 8),
+		history:         make(chan []core.SharedExchange, 8),
+	}
+	p, _, socket := f.connect(opts, agent)
+	f.send(socket, 1, 0, "EVSHAREDSEED", "CONE", "UOWNER", "<@UBOT> seed", "app_mention")
+	f.post("CONE", f.timestamp(1), "owner tool final")
+	waitFollowState(t, p, f.timestamp(1), "confirmed")
+	f.send(socket, 2, 1, "EVSHAREDROUTINE", "CONE", "UCOWORKER", "routine status update", "message")
+	f.post("CONE", f.timestamp(1), "Fixture completed the routine update.")
+	if o := followWait(t, agent.requests); o.User != "UCOWORKER" || o.Event != "EVSHAREDROUTINE" || o.Thread != f.timestamp(1) {
+		t.Fatalf("wrong shared origin: %+v", o)
+	}
+	if history := followWait(t, agent.history); len(history) != 1 || history[0].Question != "seed" || history[0].Answer != "owner tool final" {
+		t.Fatalf("missing confirmed seed context: %+v", history)
+	}
+	f.send(socket, 2, 1, "EVSHAREDDUAL", "CONE", "UCOWORKER", "routine status update", "message")
+	f.send(socket, 3, 1, "EVSHAREDSENSITIVE", "CONE", "UCOWORKER", "sensitive status update", "message")
+	f.post("CONE", f.timestamp(1), "Fixture waiting for explicit owner confirmation.")
+	if o := followWait(t, agent.requests); o.Event != "EVSHAREDSENSITIVE" {
+		t.Fatalf("duplicate or wrong request: %+v", o)
+	}
+	if history := followWait(t, agent.history); len(history) != 2 ||
+		history[1].Question != "routine status update" || history[1].Answer != "Fixture completed the routine update." {
+		t.Fatalf("missing confirmed same-thread exchange: %+v", history)
+	}
+	f.send(socket, 4, 0, "EVSHAREDDM", "DTEST", "UOWNER", "DM_PRIVATE_CANARY shared regression", "message")
+	f.post("DTEST", "", "owner DM final")
+	f.send(socket, 5, 1, "EVSHAREDREVOKE", "CONE", "UOWNER", "/unfollow", "message")
+	f.send(socket, 6, 1, "EVSHAREDREVOKED", "CONE", "UCOWORKER", "routine status update", "message")
+	app := map[string]any{"app_id": "ASENDER", "bot_id": "BSENDER"}
+	f.ack(socket, f.write(socket, 7, 0, "EVSHAREDAPP", "CONE", "UAPP", "<@UBOT> routine status update", "message", app))
+	f.post("CONE", f.timestamp(7), "Fixture completed the routine update.")
+	if o := followWait(t, agent.requests); o.User != "UAPP" || o.SenderApp != "ASENDER" || o.SenderBot != "BSENDER" {
+		t.Fatalf("missing verified app origin: %+v", o)
+	}
+	f.ack(socket, f.write(socket, 8, 0, "EVSHAREDEXTERNAL", "CEXT", "UAPP", "<@UBOT> routine status update", "message", app))
+	f.ack(socket, f.write(socket, 9, 0, "EVUNMAPPED", "CTWO", "UAPP", "<@UBOT> routine status update", "message", app))
+	f.post("CTWO", f.timestamp(9), "Fixture completed the routine update.")
+	if o := followWait(t, agent.requests); o.Channel != "CTWO" || o.Event != "EVUNMAPPED" {
+		t.Fatalf("pool failed to route the additional channel: %+v", o)
+	}
+	if history := followWait(t, agent.history); len(history) != 0 {
+		t.Fatalf("delegated turn received added history: %+v", history)
+	}
+	var found int
+	if err := p.follow.store.db.QueryRow("SELECT count(*) FROM follow_messages WHERE ts=?", f.timestamp(8)).Scan(&found); err != nil || found != 0 {
+		t.Fatalf("external app request consumed durable admission: %d, %v", found, err)
+	}
+	f.send(socket, 10, 0, "EVNEWSEED", "CONE", "UOWNER", "<@UBOT> new seed", "app_mention")
+	f.post("CONE", f.timestamp(10), "owner tool final")
+	waitFollowState(t, p, f.timestamp(10), "confirmed")
+	f.send(socket, 11, 10, "EVTOOLARGE", "CONE", "UCOWORKER", "oversized encoded request", "message")
+	f.post("CONE", f.timestamp(10), "This message is too large")
+	if o := followWait(t, agent.requests); o.Event != "EVTOOLARGE" {
+		t.Fatalf("wrong input limit notice origin: %+v", o)
+	}
+	if history := followWait(t, agent.history); len(history) != 0 {
+		t.Fatalf("delegated turn received added history: %+v", history)
+	}
+	if history := followWait(t, agent.history); len(history) != 1 || history[0].Question != "new seed" {
+		t.Fatalf("context crossed a thread boundary: %+v", history)
+	}
+	select {
+	case o := <-agent.requests:
+		t.Fatalf("unexpected request after revoke or from external channel: %+v", o)
+	case <-f.inference:
+		t.Fatal("unexpected text-only inference")
+	case <-time.After(60 * time.Millisecond):
+	}
+}
+
+func TestCUJ_S8_SlackSharedPoolDispatchesIndependentRoots(t *testing.T) {
+	f := newFollowFixture(t)
+	opts := f.options()
+	delete(opts, "thread_follow_model_url")
+	delete(opts, "thread_follow_model")
+	opts["thread_follow_bot_chats"] = []string{
+		"cccccccc-cccc-cccc-cccc-cccccccccccc",
+		"dddddddd-dddd-dddd-dddd-dddddddddddd",
+	}
+	releaseA := make(chan struct{})
+	agent := &sharedFollowAgent{
+		followTestAgent: &followTestAgent{prompts: make(chan string, 8)},
+		requests:        make(chan core.SharedReplyOrigin, 8),
+		history:         make(chan []core.SharedExchange, 8),
+		answer: func(ctx context.Context, input string) (string, error) {
+			if input == "hold A" {
+				select {
+				case <-releaseA:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}
+			return "fixture " + input, nil
+		},
+	}
+	p, _, socket := f.connect(opts, agent)
+	f.send(socket, 1, 0, "EVPOOLSEEDA", "CONE", "UOWNER", "<@UBOT> seed A", "app_mention")
+	f.post("CONE", f.timestamp(1), "owner tool final")
+	waitFollowState(t, p, f.timestamp(1), "confirmed")
+	f.send(socket, 2, 0, "EVPOOLSEEDB", "CONE", "UOWNER", "<@UBOT> seed B", "app_mention")
+	f.post("CONE", f.timestamp(2), "owner tool final")
+	waitFollowState(t, p, f.timestamp(2), "confirmed")
+
+	f.send(socket, 3, 1, "EVPOOLHOLDA", "CONE", "UCOWORKER", "hold A", "message")
+	if o := followWait(t, agent.requests); o.Event != "EVPOOLHOLDA" {
+		t.Fatalf("root A did not reach barrier: %+v", o)
+	}
+	f.send(socket, 4, 1, "EVPOOLNEXTA", "CONE", "UCOWORKER", "next A", "message")
+	f.send(socket, 5, 2, "EVPOOLFASTB", "CONE", "UCOWORKER", "fast B", "message")
+	if o := followWait(t, agent.requests); o.Event != "EVPOOLFASTB" || o.Thread != f.timestamp(2) {
+		t.Fatalf("another root blocked or root A lost FIFO: %+v", o)
+	}
+	f.post("CONE", f.timestamp(2), "fixture fast B")
+	f.send(socket, 6, 0, "EVPOOLDM", "DTEST", "UOWNER", "DM_PRIVATE_CANARY pool overlap", "message")
+	f.post("DTEST", "", "owner DM final")
+
+	close(releaseA)
+	f.post("CONE", f.timestamp(1), "fixture hold A")
+	if o := followWait(t, agent.requests); o.Event != "EVPOOLNEXTA" {
+		t.Fatalf("root A's next request lost FIFO: %+v", o)
+	}
+	f.post("CONE", f.timestamp(1), "fixture next A")
+	waitFollowState(t, p, f.timestamp(4), "confirmed")
+}

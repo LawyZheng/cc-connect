@@ -2277,6 +2277,11 @@ func (e *Engine) Start() error {
 	readyCount := 0
 	pendingCount := 0
 	for _, p := range e.platforms {
+		if platform, ok := p.(SharedReplyPlatform); ok {
+			if agent, ok := e.agent.(SharedReply); ok {
+				platform.SetSharedReply(agent)
+			}
+		}
 		if ranker, ok := p.(ScopedHistoryRankingPlatform); ok {
 			ranker.SetScopedHistoryRanker(e.sessionManagerRanker())
 		}
