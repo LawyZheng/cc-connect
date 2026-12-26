@@ -19,10 +19,10 @@ type followCompletionMessage struct {
 	Content string `json:"content"`
 }
 
-func (r *followRuntime) answer(ctx context.Context, turn followTurn) (string, string, error) {
+func (r *followRuntime) selectFollowHistory(ctx context.Context, turn followTurn) ([]followContext, error) {
 	history, err := r.store.channelHistory(ctx, turn.origin)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 	words := followWords(turn.input)
 	var local, related []followContext
@@ -57,11 +57,28 @@ func (r *followRuntime) answer(ctx context.Context, turn followTurn) (string, st
 		}
 	}
 	local = local[:min(5, len(local))]
-	selected := append(local, related[:min(6-len(local), len(related))]...)
+	return append(local, related[:min(6-len(local), len(related))]...), nil
+}
+
+func (r *followRuntime) answer(ctx context.Context, turn followTurn) (string, string, error) {
+	var selected []followContext
+	var attribution string
+	if turn.delegated == nil {
+		var err error
+		selected, err = r.selectFollowHistory(ctx, turn)
+		if err != nil {
+			return "", "", err
+		}
+	} else if turn.delegated.app != "" {
+		attribution = "Slack app " + turn.delegated.app + ", bot user " + turn.origin.User
+	} else {
+		attribution = "Slack user " + turn.origin.User
+	}
 	payload, err := json.Marshal(struct {
 		Trigger string          `json:"trigger"`
 		History []followContext `json:"same_channel_history,omitempty"`
-	}{turn.input, selected})
+		Sender  string          `json:"verified_sender,omitempty"`
+	}{turn.input, selected, attribution})
 	if err != nil {
 		return "", "", err
 	}

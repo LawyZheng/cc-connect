@@ -22,23 +22,27 @@ import (
 )
 
 type followConfig struct {
+	enabled                     bool
 	database, completion, model string
 	hermes                      *followHermesConfig
 }
 
 func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfig, error) {
 	raw, exists := opts["thread_follow"]
-	if !exists {
-		return nil, nil
-	}
 	enabled, ok := raw.(bool)
-	if !ok {
+	if exists && !ok {
 		return nil, errors.New("slack: thread_follow must be a boolean")
 	}
 	if !enabled {
-		return nil, nil
+		if policy == nil || len(policy.guests) == 0 && policy.senderApp == "" {
+			return nil, nil
+		}
+		if opts["thread_follow_model_url"] == nil && opts["thread_follow_hermes_provider"] == nil {
+			// Keep owner routing available while delegated senders fail closed.
+			return nil, nil
+		}
 	}
-	if policy == nil || len(policy.senders) != 1 || policy.senders[0] != policy.owner {
+	if policy == nil || enabled && (len(policy.senders) != 1 || policy.senders[0] != policy.owner) {
 		return nil, errors.New("slack: thread_follow requires strict mode and only the owner in mention_senders")
 	}
 	path, _ := opts["thread_follow_database"].(string)
@@ -62,7 +66,7 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 	} else if base != "" {
 		return nil, errors.New("slack: select only one thread follow inference transport")
 	}
-	return &followConfig{path, completion, model, hermes}, nil
+	return &followConfig{enabled, path, completion, model, hermes}, nil
 }
 
 type followRoot struct{ channel, thread string }
@@ -103,6 +107,12 @@ func (p *Platform) startFollow(ctx context.Context, api string) (*followRuntime,
 	roots, err := store.pendingRoots(ctx, p.mentions.app, p.mentions.team)
 	if err != nil {
 		return nil, errors.Join(err, r.close())
+	}
+	if !p.followConfig.enabled {
+		for _, root := range roots {
+			r.kick(root)
+		}
+		return r, nil
 	}
 	eyes, err := store.pendingEyes(ctx, p.mentions.app, p.mentions.team)
 	if err != nil {
@@ -165,7 +175,7 @@ func (r *followRuntime) kick(o core.BoundOrigin) {
 
 func (r *followRuntime) drain(root core.BoundOrigin) {
 	for r.ctx.Err() == nil {
-		turn, ok, err := r.store.reserve(r.ctx, root)
+		turn, ok, err := r.store.reserveTurn(r.ctx, root, !r.platform.followConfig.enabled)
 		if err != nil {
 			slog.Warn("slack: follow reservation failed")
 		}
@@ -179,10 +189,11 @@ func (r *followRuntime) drain(root core.BoundOrigin) {
 // followInput recognizes channel text separately from the privileged engine
 // route. Syntactic validation precedes Slack's user and conversation lookups.
 type followInput struct {
-	origin core.BoundOrigin
-	text   string
-	seed   bool
-	files  []string
+	origin    core.BoundOrigin
+	text      string
+	seed      bool
+	files     []string
+	delegated *delegatedSender
 }
 
 func (r *followRuntime) followInput(data slackevents.EventsAPIEvent, payload json.RawMessage) (followInput, bool) {
@@ -246,7 +257,7 @@ func (r *followRuntime) followInput(data slackevents.EventsAPIEvent, payload jso
 		(text == "" && len(files) == 0) || len(text) > 16000 {
 		return followInput{}, false
 	}
-	return followInput{o, text, seed, files}, true
+	return followInput{origin: o, text: text, seed: seed, files: files}, true
 }
 
 // Only syntax runs on the socket loop. A bounded FIFO per root keeps slow
@@ -293,6 +304,21 @@ func (r *followRuntime) admit(input followInput) error {
 	o, text, seed := input.origin, input.text, input.seed
 	ctx, cancel := context.WithTimeout(r.ctx, 2500*time.Millisecond)
 	defer cancel()
+	if input.delegated != nil {
+		ok, err := r.allowedChannel(ctx, o, false)
+		if err != nil || !ok {
+			return err
+		}
+		ok, err = r.verifiedDelegated(ctx, o, *input.delegated)
+		if err != nil || !ok {
+			return err
+		}
+		admitted, err := r.store.admitTurn(ctx, input)
+		if admitted {
+			r.kick(o)
+		}
+		return err
+	}
 	revoke := text == "/unfollow" && len(input.files) == 0
 	if strings.HasPrefix(text, "/") && (!revoke || o.User != r.platform.mentions.owner ||
 		!core.AllowList(r.platform.allowFrom, o.User)) {
@@ -350,6 +376,10 @@ func (r *followRuntime) verifiedHuman(ctx context.Context, o core.BoundOrigin) (
 }
 
 func (r *followRuntime) internalChannel(ctx context.Context, o core.BoundOrigin) (bool, error) {
+	return r.allowedChannel(ctx, o, true)
+}
+
+func (r *followRuntime) allowedChannel(ctx context.Context, o core.BoundOrigin, internal bool) (bool, error) {
 	policy := r.platform.mentions
 	if o.App != policy.app || o.Team != policy.team ||
 		(!policy.anyChannel && !slices.Contains(policy.channels, o.Channel)) {
@@ -360,7 +390,7 @@ func (r *followRuntime) internalChannel(ctx context.Context, o core.BoundOrigin)
 		return false, err
 	}
 	return info != nil && info.ID == o.Channel && !info.IsArchived && !info.IsIM && !info.IsMpIM && (info.IsChannel || info.IsGroup) && info.IsMember &&
-		!externalConversation(info, o.Team), nil
+		(!internal || !externalConversation(info, o.Team)), nil
 }
 
 func (r *followRuntime) respond(turn followTurn) {
@@ -393,10 +423,16 @@ func (r *followRuntime) respond(turn followTurn) {
 		gate.Unlock()
 	}()
 	check, done := context.WithTimeout(ctx, 4*time.Second)
-	channel, channelErr := r.internalChannel(check, o)
-	human, humanErr := r.verifiedHuman(check, o)
+	channel, channelErr := r.allowedChannel(check, o, turn.delegated == nil)
+	var actor bool
+	var actorErr error
+	if turn.delegated == nil {
+		actor, actorErr = r.verifiedHuman(check, o)
+	} else {
+		actor, actorErr = r.verifiedDelegated(check, o, *turn.delegated)
+	}
 	done()
-	if channelErr != nil || humanErr != nil || !channel || !human {
+	if channelErr != nil || actorErr != nil || !channel || !actor {
 		return
 	}
 	var status, text string
@@ -420,7 +456,7 @@ func (r *followRuntime) respond(turn followTurn) {
 	if err != nil || !current {
 		return
 	}
-	if ok, err := r.internalChannel(send, o); err != nil || !ok {
+	if ok, err := r.allowedChannel(send, o, turn.delegated == nil); err != nil || !ok {
 		return
 	}
 	switch status {

@@ -100,6 +100,7 @@ type Platform struct {
 	eventWG           sync.WaitGroup
 	mentions          *mentionPolicy
 	mentionBot        string
+	mentionBotID      string
 	mentionDedupe     core.MessageDedup
 	sharedStatus      sharedStatusCache
 	cancel            context.CancelFunc
@@ -223,6 +224,9 @@ func (p *Platform) start(handler core.MessageHandler, api string) error {
 		if err := p.verifyMentionBot(context.Background()); err != nil {
 			return err
 		}
+	}
+	if p.mentions != nil && (len(p.mentions.guests) != 0 || p.mentions.senderApp != "") && p.followConfig == nil {
+		slog.Warn("slack: delegated mentions require a configured text-only responder")
 	}
 	p.socket = socketmode.New(p.client)
 

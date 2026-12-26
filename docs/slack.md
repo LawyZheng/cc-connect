@@ -325,6 +325,35 @@ Make sure:
 - [Discord Setup](./discord.md)
 - [Back to README](../README.md)
 
+## Delegate strict channel mentions
+
+In strict mode, optionally set `strict_bot_user` to pin the bot user ID
+returned by Slack authentication. `mention_guest_senders` lists exact
+non-owner Slack user IDs. `mention_sender_app` names one distinct Slack
+app ID. The existing channel policy still applies. Include guest user IDs
+and the sending app ID in `allow_from` when that list is restrictive.
+
+Delegated senders can explicitly mention the bot in an eligible channel
+or thread. These mentions use the text-only responder below, even with
+`thread_follow = false`. Configure its database, exact model, and one
+inference transport. Without a configured responder, delegated mentions
+receive no reply. The owner keeps the existing strict DM and mention
+routes. Delegated mentions carry verified sender attribution, use no
+conversation retrieval or owner tools, and accept no attachments or
+commands. Ordinary composer rich-text blocks can accompany the plain-text
+event, but the responder uses only the event's text. Interactive blocks are
+rejected. Delegated mentions do not follow or unfollow threads. App mentions are
+limited to one accepted mention per thread in two hours, including
+across restart.
+
+The receiving installation needs access to Slack user, conversation,
+and bot identity metadata for the configured senders. App callbacks
+must identify both the sending app and bot, and Slack's metadata must
+bind those IDs to the same-team bot user on the callback. Confirm that
+the installed app can perform the required lookups before enabling
+delegated app mentions.
+
+
 ## Follow Slack threads in strict mode
 
 Thread follow is off by default. Enable it only for a strict Slack app with the

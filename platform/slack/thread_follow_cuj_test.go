@@ -87,7 +87,7 @@ func (s *followTestSession) Send(prompt string, _ []core.ImageAttachment, _ []co
 	}
 	if strings.Contains(prompt, "DM_PRIVATE_CANARY") {
 		response = "owner DM final"
-	} else {
+	} else if !strings.Contains(prompt, "OWNER_HISTORY_CANARY") {
 		s.events <- core.Event{Type: core.EventToolUse, ToolName: "synthetic_owner_tool"}
 		s.events <- core.Event{Type: core.EventText, Content: "draft must not post"}
 	}
@@ -169,6 +169,13 @@ func (f *followFixture) handle(w http.ResponseWriter, req *http.Request) {
 			team = "TOUTSIDE"
 		}
 		write(map[string]any{"ok": true, "user": map[string]any{"id": user, "team_id": team, "is_bot": user == "UAPP"}})
+	case "/bots.info":
+		bot := req.FormValue("bot")
+		app, user := "ASENDER", "UAPP"
+		if bot != "BSENDER" {
+			app, user = "AOTHER", "UOTHERBOT"
+		}
+		write(map[string]any{"ok": true, "bot": map[string]any{"id": bot, "app_id": app, "user_id": user}})
 	case "/conversations.info":
 		channel := req.FormValue("channel")
 		if f.metadataSeen != nil && channel == "CSLOW" {
@@ -306,7 +313,7 @@ func (f *followFixture) send(socket *websocket.Conn, seq, root int64, eventID, c
 	f.ack(socket, f.write(socket, seq, root, eventID, channel, user, text, kind))
 }
 
-func (f *followFixture) write(socket *websocket.Conn, seq, root int64, eventID, channel, user, text, kind string) string {
+func (f *followFixture) write(socket *websocket.Conn, seq, root int64, eventID, channel, user, text, kind string, fields ...map[string]any) string {
 	f.t.Helper()
 	ev := map[string]any{"type": kind, "channel": channel, "user": user, "text": text, "ts": f.timestamp(seq)}
 	if kind == "thread_broadcast" {
@@ -321,6 +328,11 @@ func (f *followFixture) write(socket *websocket.Conn, seq, root int64, eventID, 
 	}
 	if root != 0 {
 		ev["thread_ts"] = f.timestamp(root)
+	}
+	for _, extra := range fields {
+		for key, value := range extra {
+			ev[key] = value
+		}
 	}
 	frame := map[string]any{"type": "events_api", "envelope_id": fmt.Sprintf("ENV%d%s", seq, eventID),
 		"payload": map[string]any{"type": "event_callback", "api_app_id": "ATEST", "team_id": "TTEST", "event_id": eventID, "event": ev,
@@ -675,5 +687,175 @@ func TestCUJ_S4_SlackConfirmedOwnerContext(t *testing.T) {
 	waitFollowState(t, p, f.timestamp(9), "revoked")
 	if prompt := owner(11, 1, "LATEST_CANARY", "owner tool final", "confirmed"); !strings.Contains(prompt, "NEW_EPOCH_CANARY") || strings.Contains(prompt, "WIRE_QUESTION_CANARY") {
 		t.Fatalf("delayed revoke did not preserve only the newer context: %q", prompt)
+	}
+}
+
+func TestCUJ_S6_SlackDelegatedMentionsStayTextOnly(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("follow=%t", enabled), func(t *testing.T) {
+			f := newFollowFixture(t)
+			opts := f.options()
+			opts["thread_follow"] = enabled
+			opts["strict_bot_user"] = "UBOT"
+			opts["mention_guest_senders"] = []string{"UGUEST"}
+			opts["mention_sender_app"] = "ASENDER"
+			opts["allow_from"] = "UOWNER,UGUEST,ASENDER"
+			agent := &followTestAgent{prompts: make(chan string, 8)}
+			p, engine, socket := f.connect(opts, agent)
+			deliver := func(seq, root int64, event, channel, user, text, kind string, extra ...map[string]any) {
+				f.ack(socket, f.write(socket, seq, root, event, channel, user, text, kind, extra...))
+			}
+			composer := func(text string) []any {
+				return []any{map[string]any{
+					"type": "rich_text", "elements": []any{map[string]any{
+						"type": "rich_text_section", "elements": []any{
+							map[string]any{"type": "user", "user_id": "UBOT"},
+							map[string]any{"type": "text", "text": text},
+						},
+					}},
+				}}
+			}
+			guestBlocks := map[string]any{"blocks": composer(" guest request")}
+			deliver(1, 0, "EVGUEST", "CONE", "UGUEST", "<@UBOT> guest request", "app_mention", guestBlocks)
+			f.post("CONE", f.timestamp(1), "follow reply: guest request")
+			waitFollowState(t, p, f.timestamp(1), "confirmed")
+			deliver(1, 0, "EVGUESTDUAL", "CONE", "UGUEST", "<@UBOT> guest request", "message", guestBlocks)
+			app := map[string]any{"app_id": "ASENDER", "bot_id": "BSENDER"}
+			deliver(2, 0, "EVAPP", "CONE", "UAPP", "<@UBOT> app request", "message", app)
+			f.post("CONE", f.timestamp(2), "follow reply: app request")
+			waitFollowState(t, p, f.timestamp(2), "confirmed")
+			deliver(2, 0, "EVAPPDUAL", "CONE", "UAPP", "<@UBOT> app request", "app_mention", app)
+			guestPrompt, appPrompt := followWait(t, f.inference), followWait(t, f.inference)
+			if !strings.Contains(guestPrompt, "UGUEST") || !strings.Contains(appPrompt, "ASENDER") ||
+				strings.Contains(guestPrompt+appPrompt, "same_channel_history") {
+				t.Fatalf("missing verified attribution or unexpected history: %s %s", guestPrompt, appPrompt)
+			}
+			for _, input := range []struct {
+				user, channel, text string
+				extra               map[string]any
+			}{
+				{"UOWNER", "CONE", "<@UBOT> owner spoof", app},
+				{"UAPP", "CONE", "<@UBOT> wrong bot", map[string]any{"app_id": "ASENDER", "bot_id": "BOTHER"}},
+				{"UAPP", "CONE", "<@UBOT> wrong app", map[string]any{"app_id": "AOTHER", "bot_id": "BSENDER"}},
+				{"UAPP", "CONE", "<@UBOT> missing bot", map[string]any{"app_id": "ASENDER"}},
+				{"UAPP", "CONE", "<@UBOT> inconsistent profile", map[string]any{"app_id": "ASENDER", "bot_id": "BSENDER", "bot_profile": map[string]any{"app_id": "AOTHER"}}},
+				{"UAPP", "CONE", "<@UBOT> app attachment", map[string]any{"app_id": "ASENDER", "bot_id": "BSENDER", "attachments": []any{map[string]any{"text": "forbidden"}}}},
+				{"UAPP", "CONE", "<@UBOT> deleted message", map[string]any{"app_id": "ASENDER", "bot_id": "BSENDER", "subtype": "message_deleted"}},
+				{"UOTHER", "CONE", "<@UBOT> mismatched bot user", app},
+				{"UAPP", "CONE", "<@UBOT> /unfollow", app},
+				{"UAPP", "CONE", "app without mention", app},
+				{"UAPP", "CONE", "<@UBOT> foreign app", map[string]any{"app_id": "ASENDER", "bot_id": "BSENDER", "team": "TOUTSIDE"}},
+				{"UBOT", "CONE", "<@UBOT> self loop", map[string]any{"app_id": "ASENDER", "bot_id": "BTEST"}},
+				{"UGUEST", "CONE", "<@UBOT> file", map[string]any{"files": []any{map[string]any{"id": "FTEST"}}}},
+				{"UGUEST", "CONE", "<@UBOT> interactive", map[string]any{"blocks": []any{map[string]any{"type": "actions", "elements": []any{map[string]any{"type": "button", "action_id": "synthetic"}}}}}},
+				{"UGUEST", "CONE", "<@UBOT> malformed blocks", map[string]any{"blocks": map[string]any{"type": "rich_text"}}},
+				{"UGUEST", "CONE", "<@UBOT> malformed rich text", map[string]any{"blocks": []any{map[string]any{"type": "rich_text", "elements": "invalid"}}}},
+				{"UGUEST", "CONE", "no explicit mention in text", guestBlocks},
+				{"UGUEST", "CONE", "<@UBOT> file with composer blocks", map[string]any{"blocks": composer(" file"), "files": []any{map[string]any{"id": "FTEST"}}}},
+
+				{"UGUEST", "CONE", "<@UBOT> /unfollow", nil},
+				{"UGUEST", "COTHER", "<@UBOT> wrong channel", nil},
+				{"UGUEST", "DTEST", "<@UBOT> guest DM", nil},
+			} {
+				seq := 3 + f.sequence.Add(1)
+				deliver(seq, 1, fmt.Sprintf("EVBAD%d", seq), input.channel, input.user, input.text, "app_mention", input.extra)
+			}
+			deliver(30, 2, "EVRATE", "CONE", "UAPP", "<@UBOT> rate limit", "app_mention", app)
+			deliver(31, 1, "EVAMBIENT", "CONE", "UCOWORKER", "outside followed root", "message")
+			if err := engine.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			_ = socket.Close()
+			p, _, socket = f.connect(opts, agent)
+			deliver(1, 0, "EVAFTERRESTART", "CONE", "UGUEST", "<@UBOT> guest request", "message")
+			deliver(2, 0, "EVAPPRESTART", "CONE", "UAPP", "<@UBOT> app request", "app_mention", app)
+			deliver(32, 0, "EVDM", "DTEST", "UOWNER", "DM_PRIVATE_CANARY", "message")
+			if prompt := followWait(t, agent.prompts); !strings.Contains(prompt, "DM_PRIVATE_CANARY") {
+				t.Fatalf("non-owner reached privileged route: %s", prompt)
+			}
+			f.post("DTEST", "", "owner DM final")
+			var rows int
+			if err := p.follow.store.db.QueryRow("SELECT COUNT(*) FROM follow_messages").Scan(&rows); err != nil || rows != 2 {
+				t.Fatalf("delegated dedupe or rejection failed: rows=%d %v", rows, err)
+			}
+			for _, root := range []int64{1, 2} {
+				o := core.BoundOrigin{App: "ATEST", Team: "TTEST", Channel: "CONE", Thread: f.timestamp(root)}
+				if active, err := p.follow.store.active(context.Background(), o); err != nil || active {
+					t.Fatalf("delegated mention unexpectedly started a follow: %v %v", active, err)
+				}
+			}
+			deliver(33, 0, "EVOWNER", "CONE", "UOWNER", "<@UBOT> OWNER_HISTORY_CANARY", "app_mention")
+			if prompt := followWait(t, agent.prompts); !strings.Contains(prompt, "OWNER_HISTORY_CANARY") {
+				t.Fatalf("owner mention did not reach its engine: %q", prompt)
+			}
+			f.post("CONE", f.timestamp(33), "owner tool final")
+			if enabled {
+				waitFollowState(t, p, f.timestamp(33), "confirmed")
+			}
+			blockCanary := map[string]any{"blocks": composer(" IGNORED_BLOCK_CANARY")}
+			deliver(34, 33, "EVDELEGATEDACTIVE", "CONE", "UGUEST", "<@UBOT> active root", "message", blockCanary)
+			deliver(34, 33, "EVDELEGATEDACTIVEDUAL", "CONE", "UGUEST", "<@UBOT> active root", "app_mention", blockCanary)
+			f.post("CONE", f.timestamp(33), "follow reply: active root")
+			waitFollowState(t, p, f.timestamp(34), "confirmed")
+			if prompt := followWait(t, f.inference); strings.Contains(prompt, "OWNER_HISTORY_CANARY") || strings.Contains(prompt, "owner tool final") || strings.Contains(prompt, "IGNORED_BLOCK_CANARY") {
+				t.Fatalf("owner context crossed into delegated inference: %q", prompt)
+			}
+			deliver(35, 33, "EVINVALIDTOOLS", "CONE", "UGUEST", "<@UBOT> invalid tool", "app_mention")
+			waitFollowState(t, p, f.timestamp(35), "uncertain")
+			_ = followWait(t, f.inference)
+			if enabled {
+				deliver(36, 33, "EVGUESTAMBIENT", "CONE", "UGUEST", "guest without mention", "message")
+				deliver(37, 33, "EVORDINARY", "CONE", "UCOWORKER", "coworker follow-up", "message")
+				f.post("CONE", f.timestamp(33), "follow reply: coworker follow-up")
+				if prompt := followWait(t, f.inference); strings.Contains(prompt, "active root") {
+					t.Fatalf("delegated exchange entered channel retrieval: %q", prompt)
+				}
+			}
+			select {
+			case prompt := <-agent.prompts:
+				t.Fatalf("unexpected privileged prompt: %s", prompt)
+			default:
+			}
+
+		})
+	}
+}
+
+func TestStrictSenderCompatibilityFailsClosedWithoutResponder(t *testing.T) {
+	f := newFollowFixture(t)
+	opts := f.options()
+	delete(opts, "thread_follow_model_url")
+	opts["thread_follow"] = false
+	opts["strict_bot_user"] = "UBOT"
+	opts["mention_guest_senders"] = []string{"UGUEST"}
+	opts["mention_sender_app"] = "ASENDER"
+	opts["allow_from"] = "UOWNER,UGUEST,ASENDER"
+	agent := &followTestAgent{prompts: make(chan string, 4)}
+	p, _, socket := f.connect(opts, agent)
+	if p.follow != nil {
+		t.Fatal("unexpected responder without configured transport")
+	}
+	f.send(socket, 1, 0, "EVGUEST", "CONE", "UGUEST", "<@UBOT> no responder", "app_mention")
+	f.ack(socket, f.write(socket, 2, 0, "EVAPP", "CONE", "UAPP", "<@UBOT> no responder", "app_mention",
+		map[string]any{"app_id": "ASENDER", "bot_id": "BSENDER"}))
+	f.send(socket, 3, 0, "EVOWNER", "DTEST", "UOWNER", "DM_PRIVATE_CANARY", "message")
+	if prompt := followWait(t, agent.prompts); !strings.Contains(prompt, "DM_PRIVATE_CANARY") {
+		t.Fatalf("non-owner used owner engine without configured responder: %q", prompt)
+	}
+	f.post("DTEST", "", "owner DM final")
+}
+
+func TestStrictSenderCompatibilityPinsAuthenticatedBot(t *testing.T) {
+	f := newFollowFixture(t)
+	opts := f.options()
+	opts["strict_bot_user"] = "UOTHERBOT"
+	raw, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := raw.(*Platform)
+	if err := p.start(func(core.Platform, *core.Message) {}, f.api.URL+"/"); err == nil ||
+		!strings.Contains(err.Error(), "could not verify") {
+		t.Fatalf("mismatched authenticated bot was accepted: %v", err)
 	}
 }
