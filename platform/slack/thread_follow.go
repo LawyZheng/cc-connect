@@ -70,6 +70,11 @@ func openFollowStore(path string) (*followStore, error) {
 			seed INTEGER NOT NULL, final TEXT NOT NULL DEFAULT '', receipt TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (app, team, channel, ts), UNIQUE (app, team, event)
 		);
+		CREATE TABLE IF NOT EXISTS follow_owner_answers (
+			app TEXT NOT NULL, team TEXT NOT NULL, event TEXT NOT NULL,
+			receipt TEXT NOT NULL, answer TEXT NOT NULL,
+			PRIMARY KEY (app, team, event)
+		);
 		CREATE TABLE IF NOT EXISTS follow_seed_files (
 			app TEXT NOT NULL, team TEXT NOT NULL, channel TEXT NOT NULL, ts TEXT NOT NULL,
 			file TEXT NOT NULL, PRIMARY KEY (app, team, channel, ts, file)
@@ -172,10 +177,11 @@ type followReceipt struct {
 	channel   string
 	root      string
 	timestamp string
+	wireText  string
 }
 
 func (s *followStore) complete(ctx context.Context, o core.BoundOrigin, final string, receipt followReceipt) error {
-	if final == "" || receipt.channel != o.Channel || receipt.root != o.Thread ||
+	if final == "" || receipt.wireText == "" || receipt.channel != o.Channel || receipt.root != o.Thread ||
 		!boundTimestamp.MatchString(receipt.timestamp) || receipt.timestamp <= o.Timestamp {
 		return fmt.Errorf("slack: incomplete follow delivery receipt")
 	}
@@ -187,13 +193,17 @@ func (s *followStore) complete(ctx context.Context, o core.BoundOrigin, final st
 	var seed bool
 	err = tx.QueryRowContext(ctx, `
 		UPDATE follow_messages SET state='confirmed', final=CASE WHEN seed THEN '' ELSE ? END, receipt=?
-		WHERE app=? AND team=? AND channel=? AND root=? AND ts=? AND event=? AND state='reserved'
+		WHERE app=? AND team=? AND channel=? AND root=? AND ts=? AND event=? AND actor=? AND state='reserved'
 		RETURNING seed`,
-		append(append([]any{final, receipt.timestamp}, followKey(o)...), o.Timestamp, o.Event)...).Scan(&seed)
+		append(append([]any{final, receipt.timestamp}, followKey(o)...), o.Timestamp, o.Event, o.User)...).Scan(&seed)
 	if err != nil {
 		return fmt.Errorf("slack: record follow receipt: %w", err)
 	}
 	if seed {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO follow_owner_answers VALUES (?, ?, ?, ?, ?)`,
+			o.App, o.Team, o.Event, receipt.timestamp, receipt.wireText); err != nil {
+			return fmt.Errorf("slack: record confirmed owner answer: %w", err)
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO followed_threads VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, followKey(o)...); err != nil {
 			return fmt.Errorf("slack: activate followed thread: %w", err)
 		}
@@ -251,6 +261,13 @@ func (s *followStore) unfollow(ctx context.Context, o core.BoundOrigin) error {
 		WHERE app=? AND team=? AND channel=? AND root=? AND state IN ('queued','reserved')
  AND (ts<=? OR (seed=0 AND NOT ?))`, append(followKey(o), o.Timestamp, newer)...); err != nil {
 		return fmt.Errorf("slack: cancel follow messages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM follow_owner_answers WHERE (app, team, event) IN (
+			SELECT app, team, event FROM follow_messages
+			WHERE app=? AND team=? AND channel=? AND root=? AND ts<=? AND seed=1
+		)`, append(followKey(o), o.Timestamp)...); err != nil {
+		return fmt.Errorf("slack: retire confirmed owner answers: %w", err)
 	}
 	return tx.Commit()
 }
@@ -342,6 +359,34 @@ type followContext struct {
 	Root  string `json:"thread"`
 	Input string `json:"message"`
 	Reply string `json:"reply,omitempty"`
+}
+
+// Keep the private owner exchange separate from channelHistory. Select the
+// newest eligible pairs, then present them in chronological message order.
+func (s *followStore) ownerHistory(ctx context.Context, o core.BoundOrigin) ([]followContext, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT input, answer FROM (
+			SELECT m.ts, substr(m.input, 1, 512) AS input, substr(a.answer, 1, 512) AS answer
+			FROM follow_messages m JOIN follow_owner_answers a USING (app, team, event, receipt)
+			WHERE m.app=? AND m.team=? AND m.channel=? AND m.root=? AND m.actor=? AND m.ts<?
+				AND m.state='confirmed' AND m.seed=1 AND m.receipt<>'' AND m.input<>''
+				AND NOT EXISTS (SELECT 1 FROM follow_messages v WHERE v.app=m.app AND v.team=m.team
+					AND v.channel=m.channel AND v.root=m.root AND v.state='revoked' AND v.ts>=m.ts)
+			ORDER BY m.ts DESC LIMIT 3
+		) ORDER BY ts`, append(followKey(o), o.User, o.Timestamp)...)
+	if err != nil {
+		return nil, fmt.Errorf("slack: read confirmed owner context: %w", err)
+	}
+	defer rows.Close()
+	var history []followContext
+	for rows.Next() {
+		var turn followContext
+		if err := rows.Scan(&turn.Input, &turn.Reply); err != nil {
+			return nil, fmt.Errorf("slack: scan confirmed owner context: %w", err)
+		}
+		history = append(history, turn)
+	}
+	return history, rows.Err()
 }
 
 // Only verified public-to-this-channel exchanges participate in retrieval.

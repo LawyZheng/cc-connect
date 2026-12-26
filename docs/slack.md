@@ -392,6 +392,15 @@ thanks, or no visible action. Seed turns use a temporary eyes reaction on the
 exact mention. A missing or mismatched post receipt holds the outcome without
 reposting it. Follow state and deduplication survive restart.
 
+Verified owner mentions receive up to three prior confirmed owner exchanges
+from the same thread as quoted context. The private follow database retains
+the exact answer confirmed by Slack, and each quoted question and answer is
+limited to 512 characters. OrcaBot includes only the newest complete exchanges
+that fit its remaining prompt byte budget after the current message, source,
+and adapter instructions. Quoted at signs are escaped to keep historical
+text from acting as an attachment reference. Collection starts with new
+confirmed posts. Unfollowing retires earlier exchanges for that root.
+
 Automatic retrieval reads confirmed exchanges from the same app, team, and
 channel, excluding revoked history and owner-agent output. It includes
 relevant related threads. With OrcaBot, a bounded read-only query to the

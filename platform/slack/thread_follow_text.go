@@ -222,5 +222,5 @@ func (r *followRuntime) post(ctx context.Context, o core.BoundOrigin, text strin
 		receipt.Message.TS != receipt.Timestamp || receipt.Message.User != r.platform.mentionBot || receipt.Message.Text != text {
 		return followReceipt{}, errors.New("Slack post receipt did not match the reply")
 	}
-	return followReceipt{receipt.Channel, receipt.Message.Thread, receipt.Timestamp}, nil
+	return followReceipt{receipt.Channel, receipt.Message.Thread, receipt.Timestamp, receipt.Message.Text}, nil
 }

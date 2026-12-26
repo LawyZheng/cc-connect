@@ -490,6 +490,7 @@ type queuedMessage struct {
 	platform          Platform
 	replyCtx          any
 	content           string
+	optionalContext   PromptContext
 	images            []ImageAttachment
 	files             []FileAttachment
 	fromVoice         bool
@@ -3186,6 +3187,7 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		platform:          p,
 		replyCtx:          msg.ReplyCtx,
 		content:           msg.Content,
+		optionalContext:   msg.OptionalContext,
 		images:            msg.Images,
 		files:             msg.Files,
 		fromVoice:         msg.FromVoice,
@@ -3828,7 +3830,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			sendDone <- fmt.Errorf("agent session became nil")
 			return
 		}
-		sendDone <- as.Send(promptContent, msg.Images, msg.Files)
+		sendDone <- sendAgentPrompt(as, promptContent, msg.OptionalContext, msg.Images, msg.Files)
 	}()
 
 	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx)
@@ -5999,7 +6001,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						nextSend <- fmt.Errorf("agent session became nil")
 						return
 					}
-					nextSend <- as.Send(queuedPrompt, queued.images, queued.files)
+					nextSend <- sendAgentPrompt(as, queuedPrompt, queued.optionalContext, queued.images, queued.files)
 				}()
 				pendingSend = nextSend
 
@@ -6334,7 +6336,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 				sendDone <- fmt.Errorf("agent session became nil")
 				return
 			}
-			sendDone <- as.Send(prompt, queued.images, queued.files)
+			sendDone <- sendAgentPrompt(as, prompt, queued.optionalContext, queued.images, queued.files)
 		}()
 
 		var stopTyping func()

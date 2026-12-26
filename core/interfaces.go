@@ -447,6 +447,12 @@ type AgentSession interface {
 	Close() error
 }
 
+// ContextualAgentSession can budget optional context after assembling the
+// required prompt and any adapter-specific instructions.
+type ContextualAgentSession interface {
+	SendWithContext(prompt string, context PromptContext, images []ImageAttachment, files []FileAttachment) error
+}
+
 // PermissionResult represents the user's decision on a permission request.
 type PermissionResult struct {
 	Behavior     string         `json:"behavior"`               // "allow" or "deny"
