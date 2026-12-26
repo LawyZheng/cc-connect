@@ -17,6 +17,15 @@ import (
 	"github.com/slack-go/slack/socketmode"
 )
 
+const (
+	slackFutureTolerance = 30 * time.Second
+	slackStrictMaxAge    = time.Minute
+)
+
+func slackEventInWindow(at, now time.Time, maxAge time.Duration) bool {
+	return !at.After(now.Add(slackFutureTolerance)) && now.Sub(at) < maxAge
+}
+
 var policyID = regexp.MustCompile(`^[A-Z][A-Z0-9]+$`)
 var literalSlackText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
@@ -230,7 +239,7 @@ func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) 
 	micros, _ := strconv.ParseInt(origin.Timestamp[11:], 10, 64)
 	at := time.Unix(seconds, micros*1000)
 	// The acceptance window is no longer than the in-process dedupe window.
-	if core.IsOldMessage(at) || time.Since(at) >= time.Minute || at.After(time.Now().Add(2*time.Second)) {
+	if core.IsOldMessage(at) || !slackEventInWindow(at, time.Now(), slackStrictMaxAge) {
 		return nil, nil, "outside_time_window"
 	}
 	shared := origin.Kind == "app_mention"
@@ -246,8 +255,9 @@ func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) 
 		(shared || len(files) != 0 || (text != "/stop" && text != "/cancel"))) {
 		return nil, nil, "empty_or_command"
 	}
-	if p.mentionDedupe.IsDuplicate("event:"+origin.Event) ||
-		p.mentionDedupe.IsDuplicate("message:"+origin.Channel+":"+origin.Timestamp) {
+	retention := slackStrictMaxAge + slackFutureTolerance
+	if p.mentionDedupe.IsDuplicateWithRetention("event:"+origin.Event, retention) ||
+		p.mentionDedupe.IsDuplicateWithRetention("message:"+origin.Channel+":"+origin.Timestamp, retention) {
 		return nil, nil, "duplicate"
 	}
 	if shared {

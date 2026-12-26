@@ -22,6 +22,12 @@ type MessageDedup struct {
 // IsDuplicate returns true if msgID was already seen within the TTL window.
 // Empty msgID is never considered a duplicate.
 func (d *MessageDedup) IsDuplicate(msgID string) bool {
+	return d.IsDuplicateWithRetention(msgID, dedupTTL)
+}
+
+// IsDuplicateWithRetention allows a platform to match its acceptance window.
+// Callers must use a consistent retention duration for each cache.
+func (d *MessageDedup) IsDuplicateWithRetention(msgID string, retention time.Duration) bool {
 	if msgID == "" {
 		return false
 	}
@@ -32,7 +38,7 @@ func (d *MessageDedup) IsDuplicate(msgID string) bool {
 	}
 	now := time.Now()
 	for k, t := range d.seen {
-		if now.Sub(t) > dedupTTL {
+		if now.Sub(t) > retention {
 			delete(d.seen, k)
 		}
 	}

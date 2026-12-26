@@ -56,3 +56,21 @@ func TestIsOldMessage(t *testing.T) {
 		t.Error("message 1s before startup should be within grace period")
 	}
 }
+
+func TestMessageDedup_SkewRetention(t *testing.T) {
+	now := time.Now()
+	d := MessageDedup{seen: map[string]time.Time{
+		"admitted-early": now.Add(-89 * time.Second),
+		"expired":        now.Add(-91 * time.Second),
+	}}
+	if !d.IsDuplicateWithRetention("admitted-early", 90*time.Second) {
+		t.Fatal("retry near stale cutoff lost dedupe protection")
+	}
+	if d.IsDuplicateWithRetention("expired", 90*time.Second) {
+		t.Fatal("expired key was retained")
+	}
+	d = MessageDedup{seen: map[string]time.Time{"legacy": now.Add(-61 * time.Second)}}
+	if d.IsDuplicate("legacy") {
+		t.Fatal("default platform retention changed")
+	}
+}
