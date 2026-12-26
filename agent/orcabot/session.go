@@ -5,6 +5,7 @@ package orcabot
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -252,6 +253,9 @@ func (s *sessionLease) SendWithContext(prompt string, optional core.PromptContex
 		_, _ = a.backend.call(turnCtx, prepared)
 	}
 	final, settled := a.settle(turnCtx, turn)
+	if settled && final.Status == "held" {
+		slog.Warn("orcabot: session final held", "request_id", turn.request.ID, "reason", final.Reason)
+	}
 	if !settled || final.Status != "proved" {
 		return errors.New("orcabot: no verified final for this request")
 	}

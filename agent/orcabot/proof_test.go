@@ -280,8 +280,10 @@ func TestRuntimeProofRejectsAmbiguousEvidence(t *testing.T) {
   conflict = true;
   a.equal((await run(op, olderConflict)).status, "held");
   const budget = fake(page);
+  let pages = 0;
   budget.call = (method, params) => {
     if (method !== "agentSession.history") return rpc(method);
+    pages++;
     const seq = params.cursor ? params.cursor.sequence - 1 : 100;
     return {ok:true, result:{ok:true, page:{...page, direction:params.direction,
       items:[{...page.items[0], itemId:"older-"+seq, sequence:seq}], submissions:[],
@@ -297,7 +299,9 @@ func TestRuntimeProofRejectsAmbiguousEvidence(t *testing.T) {
     };
     await a.rejects(run(op, changing), /history snapshot changed/);
   }
+  pages = 0;
   a.equal((await run(op, budget)).reason, "history_budget");
+  a.equal(pages, 24);
   const mediaFinal = {...op, structured:true};
   const interrupted = structuredClone(page);
   interrupted.items[1].body.state = "interrupted";

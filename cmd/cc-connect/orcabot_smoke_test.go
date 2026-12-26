@@ -250,6 +250,9 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 						}
 					default:
 						result = syntheticJournal(admitted, params, normal, strict, mediaDigests, inlinePNG, workspace)
+						if normal && !strict {
+							result = syntheticDeepHomeJournal(admitted, params)
+						}
 					}
 					if !normal && len(admitted) >= 7 {
 						page := result.(fixtureJSON)["page"].(fixtureJSON)
@@ -346,6 +349,11 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 	})
 	serve.HandleFunc("/chat.postMessage", func(w http.ResponseWriter, r *http.Request) {
 		channel := r.FormValue("channel")
+		if normal && !strict && r.FormValue("text") == "❌ Error: orcabot: no verified final for this request" {
+			posted <- "unverified final"
+			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
+			return
+		}
 		if strict && channel == "CFIRST" && strings.HasPrefix(r.FormValue("text"), "📬 Message received") {
 			if r.FormValue("mrkdwn") != "false" || r.FormValue("parse") != "none" {
 				fixtureErrors <- "queue acknowledgement enabled shared markup"
@@ -555,6 +563,16 @@ app_token = "xapp-fixture"
 				t.Fatalf("got reply %q, want %q", reply, want)
 			}
 		}
+		send(socket, "AmbiguousDeepHome", fmt.Sprintf("%d.000006", now), "")
+		_ = smokeReceive(t, ctx, mutations)
+		if reply := smokeReceive(t, ctx, posted); reply != "unverified final" {
+			t.Fatalf("deep conflicting submission posted a response: %q", reply)
+		}
+		send(socket, "OverJournalPageCap", fmt.Sprintf("%d.000007", now), "")
+		_ = smokeReceive(t, ctx, mutations)
+		if reply := smokeReceive(t, ctx, posted); reply != "unverified final" {
+			t.Fatalf("journal exceeding the page cap posted a response: %q", reply)
+		}
 		select {
 		case err := <-fixtureErrors:
 			t.Fatal(err)
@@ -759,4 +777,47 @@ func syntheticBudgetPage(params fixtureJSON) fixtureJSON {
 		"items": []fixtureJSON{{"itemId": fmt.Sprintf("old-%d", seq), "sequence": seq, "revision": 1, "observedAt": 1,
 			"body": fixtureJSON{"kind": "message", "role": "assistant", "blocks": []fixtureJSON{{"type": "text", "text": "old"}}}}},
 	}}
+}
+
+// The requested turn and a newer unrelated reply are on the tail page.
+// Twelve older pages must still be checked for conflicting evidence.
+func syntheticDeepHomeJournal(admitted []string, params fixtureJSON) fixtureJSON {
+	archive := syntheticJournal(admitted, fixtureJSON{"direction": "before"}, true, false, nil, "", "")
+	page := archive["page"].(fixtureJSON)
+	page["direction"] = params["direction"]
+	olderPages := 12
+	if len(admitted) == 5 {
+		olderPages = 24
+	}
+	tailSequence := olderPages + 1 + 3*len(admitted)
+	page["liveCursor"] = fixtureJSON{"epoch": "epoch", "sequence": tailSequence}
+	if params["direction"] == "tail" {
+		items := page["items"].([]fixtureJSON)
+		for _, item := range items {
+			item["sequence"] = item["sequence"].(int) + olderPages
+		}
+		for _, submission := range page["submissions"].([]fixtureJSON) {
+			submission["acceptedSequence"] = submission["acceptedSequence"].(int) + olderPages
+		}
+		items = append(items, fixtureJSON{"itemId": "later-unrelated", "sequence": tailSequence,
+			"turnScope": fixtureJSON{"kind": "turn", "turnItemId": "unrelated-turn"},
+			"body":      fixtureJSON{"kind": "message", "role": "assistant", "blocks": []fixtureJSON{{"type": "text", "text": "must never be posted"}}}})
+		page["items"], page["hasOlder"], page["hasNewer"] = items, true, false
+		page["window"] = fixtureJSON{"nextCursor": fixtureJSON{"epoch": "epoch", "sequence": olderPages + 1}}
+		return archive
+	}
+	sequence := int(params["cursor"].(map[string]any)["sequence"].(float64)) - 1
+	page["items"] = []fixtureJSON{{"itemId": fmt.Sprintf("older-%d", sequence), "sequence": sequence,
+		"body": fixtureJSON{"kind": "message", "role": "assistant", "blocks": []fixtureJSON{{"type": "text", "text": "old unrelated reply"}}}}}
+	page["submissions"] = []fixtureJSON{}
+	if len(admitted) == 4 && sequence == 1 {
+		id := admitted[3]
+		page["items"].([]fixtureJSON)[0]["itemId"] = "orca:conflicting-dispatch"
+		page["submissions"] = []fixtureJSON{{"clientMessageId": "conflicting-dispatch", "queuedMessageId": id,
+			"payloadFingerprint": id, "dispatchState": "accepted", "providerItemId": "other-provider",
+			"handoverRecorded": true, "acceptedSequence": 1, "handedOverAt": 100, "submittedAt": 99, "fence": 4}}
+	}
+	page["hasOlder"], page["hasNewer"] = sequence > 1, true
+	page["window"] = fixtureJSON{"nextCursor": fixtureJSON{"epoch": "epoch", "sequence": sequence}}
+	return archive
 }

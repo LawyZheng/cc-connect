@@ -91,7 +91,10 @@ async function history(call, c, deadline) {
   const items = [], submissions = [];
   const ids = new Set();
   let retainedBytes = 0;
-  for (let n = 0; n < 12; n++) {
+  // A busy Home can exceed twelve pages even when the exact final is on
+  // the tail. Keep checking the complete snapshot for conflicting evidence,
+  // subject to the existing byte and wall-clock limits.
+  for (let n = 0; n < 24; n++) {
     const direction = cursor ? "before" : "tail";
     const result = await call("agentSession.history", {
       sessionId: c.sessionId, direction, limit: 100, ...(cursor ? { cursor } : {})
