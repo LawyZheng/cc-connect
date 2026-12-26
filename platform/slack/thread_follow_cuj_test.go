@@ -77,6 +77,14 @@ func (s *followTestSession) Send(prompt string, _ []core.ImageAttachment, _ []co
 		return fmt.Errorf("synthetic send failure")
 	}
 	response := "owner tool final"
+	switch {
+	case strings.HasSuffix(prompt, "WIRE_QUESTION_CANARY"):
+		response = "WIRE_ANSWER_CANARY <hello> & hi\r\nsecond line @"
+	case strings.HasSuffix(prompt, "BAD_POST_CANARY"):
+		response = "uncertain owner answer"
+	case strings.HasSuffix(prompt, "SILENT_OWNER_CANARY"):
+		response = ""
+	}
 	if strings.Contains(prompt, "DM_PRIVATE_CANARY") {
 		response = "owner DM final"
 	} else {
@@ -605,5 +613,67 @@ func TestThreadFollowFinalOnlyRejectsMedia(t *testing.T) {
 	}
 	if err := p.SendFile(context.Background(), rc, core.FileAttachment{}); err == nil {
 		t.Fatal("file bypassed final delivery")
+	}
+}
+
+func TestCUJ_S4_SlackConfirmedOwnerContext(t *testing.T) {
+	f := newFollowFixture(t)
+	opts := f.options()
+	agent := &followTestAgent{prompts: make(chan string, 16)}
+	p, engine, socket := f.connect(opts, agent)
+	owner := func(seq, root int64, text, answer, state string) string {
+		t.Helper()
+		f.send(socket, seq, root, fmt.Sprintf("EVOWNER%d", seq), "CONE", "UOWNER", "<@UBOT> "+text, "app_mention")
+		prompt := followWait(t, agent.prompts)
+		if root == 0 {
+			root = seq
+		}
+		if answer != "" {
+			f.post("CONE", f.timestamp(root), answer)
+		}
+		waitFollowState(t, p, f.timestamp(seq), state)
+		return prompt
+	}
+	owner(1, 0, `@"old" @/tmp/old @~/old @FiLe:old @ WIRE_QUESTION_CANARY`, "WIRE_ANSWER_CANARY &lt;hello&gt; &amp; hi\nsecond line @", "confirmed")
+	owner(2, 0, "OTHER_ROOT_CANARY", "owner tool final", "confirmed")
+	owner(3, 1, "BAD_POST_CANARY", "uncertain owner answer", "uncertain")
+	owner(4, 1, "SILENT_OWNER_CANARY", "", "confirmed")
+	f.send(socket, 5, 1, "EVCOWORKER", "CONE", "UCOWORKER", "COWORKER_CANARY", "message")
+	f.post("CONE", f.timestamp(1), "follow reply: COWORKER_CANARY")
+	waitFollowState(t, p, f.timestamp(5), "confirmed")
+	if prompt := followWait(t, f.inference); strings.Contains(prompt, "WIRE_ANSWER_CANARY") {
+		t.Fatalf("owner answer entered coworker history: %s", prompt)
+	}
+	f.send(socket, 6, 0, "EVDM", "DTEST", "UOWNER", "DM_PRIVATE_CANARY", "message")
+	_ = followWait(t, agent.prompts)
+	f.post("DTEST", "", "owner DM final")
+
+	if err := engine.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	_ = socket.Close()
+	p, _, socket = f.connect(opts, agent)
+	prompt := owner(7, 1, "CURRENT_OWNER_CANARY", "owner tool final", "confirmed")
+	if !strings.Contains(prompt, "WIRE_QUESTION_CANARY") || !strings.Contains(prompt, "WIRE_ANSWER_CANARY &lt;hello&gt; &amp; hi") ||
+		!strings.HasSuffix(prompt, "CURRENT_OWNER_CANARY") {
+		t.Fatalf("restart lost the confirmed question or Slack wire answer: %q", prompt)
+	}
+	if strings.Contains(prompt, "@") || !strings.Contains(prompt, `\u0040`) {
+		t.Fatalf("historical at signs reached the prompt without escaping: %q", prompt)
+	}
+	for _, forbidden := range []string{"OTHER_ROOT_CANARY", "BAD_POST_CANARY", "SILENT_OWNER_CANARY", "COWORKER_CANARY", "DM_PRIVATE_CANARY", "draft must not post"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("unexpected %s in owner prompt: %q", forbidden, prompt)
+		}
+	}
+	f.send(socket, 8, 1, "EVREVOKE", "CONE", "UOWNER", "/unfollow", "message")
+	waitFollowState(t, p, f.timestamp(8), "revoked")
+	if prompt := owner(10, 1, "NEW_EPOCH_CANARY", "owner tool final", "confirmed"); strings.Contains(prompt, "WIRE_QUESTION_CANARY") {
+		t.Fatalf("re-follow picked up revoked context: %q", prompt)
+	}
+	f.send(socket, 9, 1, "EVDELAYEDREVOKE", "CONE", "UOWNER", "/unfollow", "message")
+	waitFollowState(t, p, f.timestamp(9), "revoked")
+	if prompt := owner(11, 1, "LATEST_CANARY", "owner tool final", "confirmed"); !strings.Contains(prompt, "NEW_EPOCH_CANARY") || strings.Contains(prompt, "WIRE_QUESTION_CANARY") {
+		t.Fatalf("delayed revoke did not preserve only the newer context: %q", prompt)
 	}
 }

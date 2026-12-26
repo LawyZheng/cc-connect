@@ -167,6 +167,10 @@ func (s *sessionLease) Close() error {
 }
 
 func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	return s.SendWithContext(prompt, core.PromptContext{}, images, files)
+}
+
+func (s *sessionLease) SendWithContext(prompt string, optional core.PromptContext, images []core.ImageAttachment, files []core.FileAttachment) error {
 	if len(prompt) > maxText || (strings.TrimSpace(prompt) == "" && len(images)+len(files) == 0) {
 		return errors.New("orcabot: expected bounded text or supported attachments")
 	}
@@ -226,6 +230,7 @@ func (s *sessionLease) Send(prompt string, images []core.ImageAttachment, files 
 	if len(turn.request.Text)+len(sameTurnGuidance) <= maxText {
 		turn.request.Text += sameTurnGuidance
 	}
+	turn.request.Text = optional.Prepend(turn.request.Text, maxText)
 	var prepared operation
 	if len(media) != 0 {
 		prepared = turn.request

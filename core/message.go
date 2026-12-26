@@ -247,6 +247,8 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
+	// OptionalContext contains quoted data that an agent may omit to fit its prompt.
+	OptionalContext PromptContext
 }
 
 // EventType distinguishes different kinds of agent output.
@@ -307,6 +309,40 @@ type HistoryEntry struct {
 	Role      string    `json:"role"` // "user" or "assistant"
 	Content   string    `json:"content"`
 	Timestamp time.Time `json:"timestamp"`
+}
+
+// PromptContext contains whole optional entries ordered oldest to newest.
+type PromptContext struct {
+	Header  string
+	Entries []string
+}
+
+// Prepend includes the newest entries that fit, preserving chronological order.
+// maxBytes includes the prompt and newlines. A negative limit is unlimited.
+func (c PromptContext) Prepend(prompt string, maxBytes int) string {
+	n := len(prompt) + len(c.Header) + 1
+	first := len(c.Entries)
+	for first > 0 {
+		n += len(c.Entries[first-1]) + 1
+		if maxBytes >= 0 && n > maxBytes {
+			break
+		}
+		first--
+	}
+	if first == len(c.Entries) {
+		return prompt
+	}
+	return c.Header + "\n" + strings.Join(c.Entries[first:], "\n") + "\n" + prompt
+}
+
+func sendAgentPrompt(s AgentSession, prompt string, optional PromptContext, images []ImageAttachment, files []FileAttachment) error {
+	if len(optional.Entries) != 0 {
+		if contextual, ok := s.(ContextualAgentSession); ok {
+			return contextual.SendWithContext(prompt, optional, images, files)
+		}
+		prompt = optional.Prepend(prompt, -1)
+	}
+	return s.Send(prompt, images, files)
 }
 
 // AgentSessionInfo describes one session as reported by the agent backend.

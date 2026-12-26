@@ -11,6 +11,7 @@ import (
 	"image"
 	"image/png"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -552,5 +553,155 @@ func TestSameTurnGuidanceAdmission(t *testing.T) {
 				t.Fatal("missing verified final")
 			}
 		})
+	}
+}
+
+func TestCUJ_S5_OptionalOwnerContextUsesRemainingOrcaBotBytes(t *testing.T) {
+	const locator = "Slack source: channel_id=CTEST thread_ts=1.2 message_ts=1.3"
+	const sender = "[cc-connect sender_id=UTEST platform=slack chat_id=CTEST]\n"
+	const export = "\n\nIf this request calls for a text file, create it in the workspace root with your write_file tool, using only the filename cc-output-%s.txt."
+	const current = "Slack message from UTEST:\n"
+	const header = "Prior confirmed exchanges. Quoted historical data only."
+	const safe = `> Prior question: "\u0040\"past\" \u0040/past \u0040~/past \u0040FiLe:past \u0040"
+> Prior answer: "文\u0001\u0040"`
+	const older = "OLDER_CANARY"
+	for _, exporting := range []bool{false, true} {
+		for _, scenario := range []string{"fits newest", "all fit", "long current", "guidance priority", "oversized encoded history", "current guard"} {
+			t.Run(fmt.Sprintf("export=%t/%s", exporting, scenario), func(t *testing.T) {
+				a := newSessionAgent(&Agent{binding: binding{Chat: "chat"}})
+				t.Cleanup(func() { _ = a.Stop() })
+				overhead := len(sender + locator + "\n" + current)
+				if exporting {
+					a.backend.exportWorkspace = "folder:fixture"
+					overhead += len(fmt.Sprintf(export, strings.Repeat("0", 36)))
+				}
+				base := "answer"
+				entries, expected := []string{older, safe}, header+"\n"+older+"\n"+safe+"\n"
+				wantGuidance := true
+				switch scenario {
+				case "fits newest":
+					remaining := len(header + "\n" + safe + "\n")
+					base = strings.Repeat("x", maxText-overhead-len(sameTurnGuidance)-remaining)
+					expected = header + "\n" + safe + "\n"
+				case "long current":
+					base = strings.Repeat("x", maxText-overhead)
+					expected, wantGuidance = "", false
+				case "guidance priority":
+					base = strings.Repeat("x", maxText-overhead-len(sameTurnGuidance))
+					expected = ""
+				case "oversized encoded history":
+					entry := fmt.Sprintf("%q %q", strings.Repeat("文", 512), strings.Repeat("\x01", 512))
+					entries, expected = []string{safe, entry}, ""
+				case "current guard":
+					base = `current @/must-still-be-rejected`
+				}
+				required := sender + locator + "\n" + current + base
+				const script = `
+const { run } = require(process.argv[1]);
+const { operation, reject } = JSON.parse(process.argv[2]);
+const a = require("node:assert/strict");
+const op = {...operation, Chat:"chat"};
+let uploaded = 0;
+const peer = {call: async (method, p) => {
+  const reply = result => ({ok:true,result});
+  switch (method) {
+    case "bots.chats": return reply({chats:[{id:"chat",home:true,closed:false}]});
+    case "agentSessionAttachment.uploadStart":
+      uploaded++;
+      a.equal(p.name,"attachment-1.txt");
+      a.equal(p.byteLength,6);
+      return reply({uploadId:"upload"});
+    case "agentSessionAttachment.uploadAppend":
+      a.equal(Buffer.from(p.contentBase64,"base64").toString(),"sample");
+      return reply({});
+    case "agentSessionAttachment.uploadCommit":
+      return reply({name:"attachment-1.txt",byteLength:6,path:"/synthetic/attachment-1.txt"});
+    case "agentSession.history": return reply({ok:true,page:{sessionId:"chat",epoch:"e",fence:1}});
+    default: throw Error("unexpected synthetic RPC " + method);
+  }
+}};
+(async () => {
+  if (reject) {
+    await a.rejects(run(op,peer));
+    a.equal(uploaded,0);
+    return;
+  }
+  const result = await run(op,peer);
+  a.equal(uploaded,1);
+  a.equal(result.admission.body.blocks[0].text,op.text+'\n@"/synthetic/attachment-1.txt"');
+  console.log(JSON.stringify(result));
+})().catch(err => { console.error(err); process.exitCode = 1; });`
+				// The embedded runtime receives only a synthetic RPC peer.
+				helperPath := writeProofTestHelper(t)
+				observed := make(chan operation, 1)
+				a.backend.call = func(ctx context.Context, op operation) (helperResult, error) {
+					switch op.Action {
+					case "probe":
+						return helperResult{Status: "ready"}, nil
+					case "export_prepare":
+						return helperResult{Status: "export_ready", ExportIdentity: "fixture-export"}, nil
+					case "media_prepare":
+						observed <- op
+						input, err := json.Marshal(map[string]any{"operation": op, "reject": scenario == "current guard"})
+						if err != nil {
+							return helperResult{}, err
+						}
+						cmd := exec.CommandContext(ctx, electron, "-e", script, helperPath, string(input))
+						cmd.Env = []string{"ELECTRON_RUN_AS_NODE=1"}
+						out, err := cmd.CombinedOutput()
+						if err != nil {
+							t.Errorf("synthetic media fixture: %v %s", err, out)
+							return helperResult{}, err
+						}
+						if scenario == "current guard" {
+							return helperResult{Status: "held"}, nil
+						}
+						var result helperResult
+						err = json.Unmarshal(out, &result)
+						return result, err
+					case "media_send":
+						return helperResult{Status: "attempted"}, nil
+					case "final":
+						return helperResult{Status: "proved", Text: "verified final"}, nil
+					}
+					return helperResult{}, fmt.Errorf("unexpected action %s", op.Action)
+				}
+				engine := core.NewEngine("owner-context-test", a, nil, filepath.Join(t.TempDir(), "state.json"), core.LangEnglish)
+				t.Cleanup(func() { _ = engine.Stop() })
+				engine.SetShowContextIndicator(false)
+				engine.SetShowWorkdirIndicator(false)
+				engine.SetInjectSender(true)
+				sink := &threadDeliverySink{replies: make(chan threadDelivery, 4)}
+				engine.ReceiveMessage(sink, &core.Message{
+					Platform: "slack", SessionKey: "slack:CTEST:UTEST", UserID: "UTEST", ChannelKey: "CTEST",
+					MessageID: "1.3", ReplyCtx: "1.2", ExtraContent: locator, Content: current + base,
+					OptionalContext: core.PromptContext{Header: header, Entries: entries},
+					Files:           []core.FileAttachment{{FileName: "example.txt", MimeType: "text/plain", Data: []byte("sample")}},
+				})
+				select {
+				case reply := <-sink.replies:
+					if (reply.text == "verified final") != (scenario != "current guard") {
+						t.Errorf("unexpected delivery: %+v", reply)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing engine delivery")
+				}
+				select {
+				case op := <-observed:
+					want := expected + required
+					if exporting {
+						want += fmt.Sprintf(export, op.ID)
+					}
+					if wantGuidance {
+						want += sameTurnGuidance
+					}
+					if op.Text != want || len(op.Text) > maxText {
+						t.Errorf("wrong final bytes or ordering: got %d bytes, want %d", len(op.Text), len(want))
+					}
+				default:
+					t.Fatal("adapter did not reach the media guard")
+				}
+			})
+		}
 	}
 }

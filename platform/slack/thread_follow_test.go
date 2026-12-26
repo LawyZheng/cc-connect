@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +28,7 @@ func TestThreadFollowDurableReceiptAndDedupe(t *testing.T) {
 	if _, ok, err := store.reserve(ctx, o); !ok || err != nil {
 		t.Fatalf("reserve: %v %v", ok, err)
 	}
-	if err := store.complete(ctx, o, "answer", followReceipt{o.Channel, o.Thread, "1000000000.000002"}); err != nil {
+	if err := store.complete(ctx, o, "answer", followReceipt{o.Channel, o.Thread, "1000000000.000002", "Slack-confirmed answer"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.db.Close(); err != nil {
@@ -84,7 +85,7 @@ func TestThreadFollowReservationsIsolateRootsAndDoNotReplay(t *testing.T) {
 	if turn, ok, err := store.reserve(ctx, b); !ok || err != nil || turn.input != b.Event {
 		t.Fatalf("reserve B while A is occupied: %+v %v %v", turn, ok, err)
 	}
-	if err := store.complete(ctx, b, "answer", followReceipt{a.Channel, a.Thread, "1000000000.000004"}); err == nil {
+	if err := store.complete(ctx, b, "answer", followReceipt{a.Channel, a.Thread, "1000000000.000004", "Slack-confirmed answer"}); err == nil {
 		t.Fatal("accepted receipt from another thread")
 	}
 	if err := store.db.Close(); err != nil {
@@ -134,7 +135,7 @@ func TestThreadFollowUnfollowPreventsStaleReceiptFromReactivating(t *testing.T) 
 	if ok, err := store.admit(ctx, late, "older seed", true); ok || err != nil {
 		t.Fatalf("late seed admitted after unfollow: %v %v", ok, err)
 	}
-	receipt := followReceipt{root.Channel, root.Thread, "1000000000.000004"}
+	receipt := followReceipt{root.Channel, root.Thread, "1000000000.000004", "Slack-confirmed answer"}
 	if err := store.complete(ctx, root, "late answer", receipt); err == nil {
 		t.Fatal("accepted a receipt for a revoked reservation")
 	}
@@ -172,7 +173,7 @@ func TestThreadFollowDelayedUnfollowPreservesNewerSeed(t *testing.T) {
 	if _, ok, err := s.reserve(ctx, root); !ok || err != nil {
 		t.Fatalf("reserve %v %v", ok, err)
 	}
-	if err := s.complete(ctx, root, "posted", followReceipt{root.Channel, root.Thread, "1000000000.000004"}); err != nil {
+	if err := s.complete(ctx, root, "posted", followReceipt{root.Channel, root.Thread, "1000000000.000004", "Slack-confirmed answer"}); err != nil {
 		t.Fatal(err)
 	}
 	stop := root
@@ -236,6 +237,11 @@ func TestThreadFollowStoreOpensPreviousSchemaAndReleasesLease(t *testing.T) {
 	if err != nil || len(history) != 1 || history[0].Input != "public seed" || history[0].Reply != "" {
 		t.Fatalf("older public seed or privacy filter did not survive: %+v, %v", history, err)
 	}
+	owner := root
+	owner.Timestamp, owner.User = "1000000000.000004", "UOWNER"
+	if history, err := store.ownerHistory(ctx, owner); err != nil || len(history) != 0 {
+		t.Fatalf("legacy owner turns must not be backfilled: %+v, %v", history, err)
+	}
 	queued, ok, err := store.reserve(ctx, root)
 	if !ok || err != nil || queued.origin.Event != "EVQUEUED" {
 		t.Fatalf("restart replayed an uncertain turn or lost queued input: %+v, %v", queued, err)
@@ -293,7 +299,7 @@ func TestThreadFollowStoreHistoryKeepsOnlyConfirmedSameAudience(t *testing.T) {
 	confirm := func(root core.BoundOrigin, input, timestamp, event string) {
 		t.Helper()
 		item := admit(root, input, timestamp, event, true)
-		receipt := followReceipt{root.Channel, root.Thread, "1000000000.000090"}
+		receipt := followReceipt{root.Channel, root.Thread, "1000000000.000090", "Slack-confirmed answer"}
 		if err := store.complete(ctx, item, "PRIVATE_OWNER_FINAL_CANARY", receipt); err != nil {
 			t.Fatal(err)
 		}
@@ -320,7 +326,7 @@ func TestThreadFollowStoreHistoryKeepsOnlyConfirmedSameAudience(t *testing.T) {
 	}
 	confirm(revoked, "reopened thread seed", "1000000000.000007", "EVREOPEN")
 	reply := admit(related, "coworker question", "1000000000.000008", "EVCOWORKER", false)
-	if err := store.complete(ctx, reply, "PUBLIC_COWORKER_REPLY", followReceipt{related.Channel, related.Thread, "1000000000.000009"}); err != nil {
+	if err := store.complete(ctx, reply, "PUBLIC_COWORKER_REPLY", followReceipt{related.Channel, related.Thread, "1000000000.000009", "Slack-confirmed answer"}); err != nil {
 		t.Fatal(err)
 	}
 	info := admit(origin, "confirmed informational input", "1000000000.000005", "EVINFO", false)
@@ -456,5 +462,63 @@ func TestThreadFollowStoreSilentCompletionRequiresReservation(t *testing.T) {
 				t.Fatalf("reported success for %s reservation", state)
 			}
 		})
+	}
+}
+
+func TestThreadFollowOwnerHistoryBoundsAndActor(t *testing.T) {
+	ctx := context.Background()
+	store, err := openFollowStore(filepath.Join(t.TempDir(), "follow.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.db.Close()
+	root := core.BoundOrigin{App: "ATEST", Team: "TTEST", Channel: "CTEST", Thread: "1000000000.000001", User: "UOWNER"}
+	for n := 1; n <= 5; n++ {
+		o := root
+		o.Timestamp, o.Event = fmt.Sprintf("1000000000.%06d", n), fmt.Sprintf("EV%d", n)
+		question := fmt.Sprintf("question %d ", n) + strings.Repeat("x", 600)
+		if ok, err := store.admit(ctx, o, question, true); err != nil || !ok {
+			t.Fatalf("admit %v: %v", o, err)
+		}
+		if _, ok, err := store.reserve(ctx, root); err != nil || !ok {
+			t.Fatalf("reserve %v: %v", o, err)
+		}
+		receipt := followReceipt{o.Channel, o.Thread, "1000000000.000010", strings.Repeat("y", 600)}
+		if n == 5 {
+			revoke := o
+			revoke.Timestamp, revoke.Event = "1000000000.000006", "EVREVOKE"
+			if err := store.unfollow(ctx, revoke); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.complete(ctx, o, "answer", receipt); err == nil {
+				t.Fatal("cancelled reservation accepted as owner context")
+			}
+			continue
+		}
+		if err := store.complete(ctx, o, "answer", receipt); err != nil {
+			t.Fatal(err)
+		}
+		if n == 4 {
+			next := root
+			next.Timestamp = "1000000000.000005"
+			history, err := store.ownerHistory(ctx, next)
+			if err != nil || len(history) != 3 {
+				t.Fatalf("bounded owner history: %+v, %v", history, err)
+			}
+			for i, pair := range history {
+				if !strings.HasPrefix(pair.Input, fmt.Sprintf("question %d ", i+2)) || len(pair.Input) != 512 || len(pair.Reply) != 512 {
+					t.Fatalf("owner context order or size changed: %+v", pair)
+				}
+			}
+			next.User = "UOTHER"
+			if history, err := store.ownerHistory(ctx, next); err != nil || len(history) != 0 {
+				t.Fatalf("owner context crossed actor boundary: %+v, %v", history, err)
+			}
+		}
+	}
+	next := root
+	next.Timestamp = "1000000000.000007"
+	if history, err := store.ownerHistory(ctx, next); err != nil || len(history) != 0 {
+		t.Fatalf("revoked or cancelled context returned: %+v, %v", history, err)
 	}
 }
