@@ -92,7 +92,7 @@ func (p *Platform) delegatedInput(data slackevents.EventsAPIEvent) (followInput,
 	micros, _ := strconv.ParseInt(event.Timestamp[11:], 10, 64)
 	at := time.Unix(seconds, micros*1000)
 	text := strings.TrimSpace(before + after)
-	if core.IsOldMessage(at) || time.Since(at) >= time.Minute || at.After(time.Now().Add(2*time.Second)) ||
+	if core.IsOldMessage(at) || !slackEventInWindow(at, time.Now(), slackStrictMaxAge) ||
 		text == "" || strings.HasPrefix(text, "/") || len(text) > 16000 {
 		return followInput{}, true
 	}

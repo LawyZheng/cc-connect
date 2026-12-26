@@ -196,3 +196,66 @@ func TestSocketLifecycleLogging(t *testing.T) {
 		}
 	}
 }
+
+func TestStrictSlackFutureAdmission(t *testing.T) {
+	for _, tc := range []struct{ name, fields string }{
+		{"dm", `"type":"message","channel_type":"im","channel":"DTEST","user":"UOWNER","text":"fixture"`},
+		{"mention", `"type":"app_mention","channel":"CONE","user":"UOWNER","text":"<@UBOT> fixture"`},
+		{"delegated", `"type":"app_mention","channel":"CONE","user":"UGUEST","text":"<@UBOT> fixture"`},
+		{"follow", `"type":"message","channel_type":"channel","channel":"CONE","user":"UOTHER","text":"fixture"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Platform{mentions: strictTestPolicy(t), mentionBot: "UBOT", allowFrom: "UOWNER,UGUEST"}
+			p.mentions.guests = []string{"UGUEST"}
+			follow := &followRuntime{platform: p}
+			now := time.Now()
+			timestamp := func(at time.Time) string { return fmt.Sprintf("%d.%06d", at.Unix(), at.Nanosecond()/1000) }
+			event := func(id string, offset time.Duration) (slackevents.EventsAPIEvent, json.RawMessage) {
+				extra := ""
+				if tc.name == "follow" {
+					extra = fmt.Sprintf(`,"thread_ts":%q`, timestamp(now))
+				}
+				return strictTestEvent(t, id, tc.fields+fmt.Sprintf(`,"ts":%q`, timestamp(now.Add(offset)))+extra)
+			}
+			admit := func(data slackevents.EventsAPIEvent, payload json.RawMessage) bool {
+				switch tc.name {
+				case "delegated":
+					input, _ := p.delegatedInput(data)
+					return input.delegated != nil
+				case "follow":
+					_, ok := follow.followInput(data, payload)
+					return ok
+				default:
+					_, _, reason := p.strictInput(data, false)
+					return reason == ""
+				}
+			}
+			for _, offset := range []time.Duration{4 * time.Second, 29 * time.Second, 31 * time.Second} {
+				data, payload := event(fmt.Sprintf("EV%d", offset/time.Second), offset)
+				if got := admit(data, payload); got != (offset < 30*time.Second) {
+					t.Errorf("offset %s admission = %t", offset, got)
+				}
+				if offset == 4*time.Second && (tc.name == "dm" || tc.name == "mention") {
+					dup, raw := event("EVOTHER", offset)
+					if admit(dup, raw) {
+						t.Fatal("duplicate with distinct event ID admitted")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSlackAdmissionWindowEdges(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	for _, maxAge := range []time.Duration{time.Minute, 5 * time.Minute} {
+		if !slackEventInWindow(now.Add(30*time.Second), now, maxAge) ||
+			slackEventInWindow(now.Add(30*time.Second+time.Microsecond), now, maxAge) {
+			t.Fatal("future boundary must be inclusive at thirty seconds only")
+		}
+		if slackEventInWindow(now.Add(-maxAge), now, maxAge) ||
+			!slackEventInWindow(now.Add(-maxAge+time.Microsecond), now, maxAge) {
+			t.Fatalf("stale boundary changed at %s", maxAge)
+		}
+	}
+}

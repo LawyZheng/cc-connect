@@ -288,7 +288,7 @@ func (r *followRuntime) followInput(data slackevents.EventsAPIEvent, payload jso
 	micros, _ := strconv.ParseInt(o.Timestamp[11:], 10, 64)
 	at := time.Unix(seconds, micros*1000)
 	text = strings.TrimSpace(text)
-	if at.After(time.Now().Add(2*time.Second)) || time.Since(at) >= 5*time.Minute ||
+	if !slackEventInWindow(at, time.Now(), 5*time.Minute) ||
 		(text == "" && len(files) == 0) || len(text) > 16000 {
 		return followInput{}, false
 	}
