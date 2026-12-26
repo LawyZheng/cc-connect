@@ -1,0 +1,424 @@
+package slack
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	"github.com/chenhg5/cc-connect/core"
+	_ "modernc.org/sqlite"
+)
+
+type followStore struct {
+	db *sql.DB
+}
+
+func openFollowDB(path string) (*sql.DB, error) {
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("slack: inspect follow database: %w", err)
+	}
+	if info != nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
+		return nil, fmt.Errorf("slack: follow database must be a private regular file")
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("slack: open follow database: %w", err)
+	}
+	verified, statErr := file.Stat()
+	closeErr := file.Close()
+	if statErr != nil {
+		return nil, fmt.Errorf("slack: stat follow database: %w", statErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("slack: close follow database file: %w", closeErr)
+	}
+	if !verified.Mode().IsRegular() || verified.Mode().Perm()&0077 != 0 {
+		return nil, fmt.Errorf("slack: follow database must be a private regular file")
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("slack: resolve follow database path: %w", err)
+	}
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(absolute), RawQuery: "_txlock=immediate&_pragma=busy_timeout(3000)&_pragma=synchronous(FULL)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, fmt.Errorf("slack: initialize follow database: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+func openFollowStore(path string) (*followStore, error) {
+	db, err := openFollowDB(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS followed_threads (
+			app TEXT NOT NULL, team TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL,
+			PRIMARY KEY (app, team, channel, root)
+		);
+		CREATE TABLE IF NOT EXISTS follow_messages (
+			app TEXT NOT NULL, team TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL,
+			ts TEXT NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL, input TEXT NOT NULL,
+			state TEXT NOT NULL CHECK (state IN ('queued','reserved','confirmed','uncertain','cancelled','revoked')),
+			seed INTEGER NOT NULL, final TEXT NOT NULL DEFAULT '', receipt TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (app, team, channel, ts), UNIQUE (app, team, event)
+		);
+		CREATE TABLE IF NOT EXISTS follow_seed_files (
+			app TEXT NOT NULL, team TEXT NOT NULL, channel TEXT NOT NULL, ts TEXT NOT NULL,
+			file TEXT NOT NULL, PRIMARY KEY (app, team, channel, ts, file)
+		);
+		CREATE TABLE IF NOT EXISTS follow_eyes (
+			app TEXT NOT NULL, team TEXT NOT NULL, channel TEXT NOT NULL, ts TEXT NOT NULL,
+			PRIMARY KEY (app, team, channel, ts)
+		);
+		CREATE INDEX IF NOT EXISTS follow_message_queue
+			ON follow_messages (app, team, channel, root, state);
+	`); err != nil {
+		return nil, fmt.Errorf("slack: create follow tables: %w", errors.Join(err, db.Close()))
+	}
+	return &followStore{db: db}, nil
+}
+
+func followKey(o core.BoundOrigin) []any {
+	return []any{o.App, o.Team, o.Channel, o.Thread}
+}
+
+func (s *followStore) active(ctx context.Context, o core.BoundOrigin) (bool, error) {
+	var active bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM followed_threads WHERE app=? AND team=? AND channel=? AND root=?
+	)`, followKey(o)...).Scan(&active)
+	return active, err
+}
+
+// admit persists the complete input before a socket acknowledgment. Inactive
+// roots can only admit an explicitly authorized seed.
+func (s *followStore) admit(ctx context.Context, o core.BoundOrigin, input string, seed bool, files ...string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO follow_messages (app, team, channel, root, ts, event, actor, input, seed, state)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued'
+		WHERE (? OR EXISTS (
+			SELECT 1 FROM followed_threads WHERE app=? AND team=? AND channel=? AND root=?
+		)) AND NOT EXISTS (
+			SELECT 1 FROM follow_messages
+			WHERE app=? AND team=? AND channel=? AND root=? AND state='revoked' AND ts>=?
+		)
+		ON CONFLICT DO NOTHING`,
+		append(append(append(followKey(o), o.Timestamp, o.Event, o.User, input, seed, seed),
+			followKey(o)...), append(followKey(o), o.Timestamp)...)...)
+	if err != nil {
+		return false, fmt.Errorf("slack: admit follow message: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n != 1 {
+		return false, err
+	}
+	for _, file := range files {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO follow_seed_files VALUES (?, ?, ?, ?, ?)`,
+			o.App, o.Team, o.Channel, o.Timestamp, file); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type followTurn struct {
+	origin core.BoundOrigin
+	input  string
+	seed   bool
+}
+
+// reserve takes the oldest admitted message for one root. A reservation is
+// durable and must never be retried after loss of the delivery outcome.
+func (s *followStore) reserve(ctx context.Context, root core.BoundOrigin) (followTurn, bool, error) {
+	turn := followTurn{origin: root}
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE follow_messages SET state='reserved'
+		WHERE rowid=(
+			SELECT rowid FROM follow_messages
+			WHERE app=? AND team=? AND channel=? AND root=? AND state='queued'
+			ORDER BY rowid LIMIT 1
+		) AND NOT EXISTS (
+			SELECT 1 FROM follow_messages
+			WHERE app=? AND team=? AND channel=? AND root=? AND state='reserved'
+		)
+		RETURNING ts, event, actor, input, seed`, append(followKey(root), followKey(root)...)...).
+		Scan(&turn.origin.Timestamp, &turn.origin.Event, &turn.origin.User, &turn.input, &turn.seed)
+	if err == sql.ErrNoRows {
+		return followTurn{}, false, nil
+	}
+	if err != nil {
+		return followTurn{}, false, fmt.Errorf("slack: reserve follow turn: %w", err)
+	}
+	return turn, true, nil
+}
+
+type followReceipt struct {
+	channel   string
+	root      string
+	timestamp string
+}
+
+func (s *followStore) complete(ctx context.Context, o core.BoundOrigin, final string, receipt followReceipt) error {
+	if final == "" || receipt.channel != o.Channel || receipt.root != o.Thread ||
+		!boundTimestamp.MatchString(receipt.timestamp) || receipt.timestamp <= o.Timestamp {
+		return fmt.Errorf("slack: incomplete follow delivery receipt")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("slack: begin follow receipt: %w", err)
+	}
+	defer tx.Rollback()
+	var seed bool
+	err = tx.QueryRowContext(ctx, `
+		UPDATE follow_messages SET state='confirmed', final=CASE WHEN seed THEN '' ELSE ? END, receipt=?
+		WHERE app=? AND team=? AND channel=? AND root=? AND ts=? AND event=? AND state='reserved'
+		RETURNING seed`,
+		append(append([]any{final, receipt.timestamp}, followKey(o)...), o.Timestamp, o.Event)...).Scan(&seed)
+	if err != nil {
+		return fmt.Errorf("slack: record follow receipt: %w", err)
+	}
+	if seed {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO followed_threads VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`, followKey(o)...); err != nil {
+			return fmt.Errorf("slack: activate followed thread: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// abandon settles a reservation whose delivery outcome could not be verified.
+func (s *followStore) abandon(ctx context.Context, o core.BoundOrigin) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE follow_messages SET state='uncertain'
+		WHERE app=? AND team=? AND channel=? AND root=? AND ts=? AND event=? AND state='reserved'`,
+		append(followKey(o), o.Timestamp, o.Event)...)
+	return err
+}
+
+// recoverReservations requires exclusive ownership of the delivery runtime.
+func (s *followStore) recoverReservations(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE follow_messages SET state='uncertain' WHERE state='reserved'`)
+	return err
+}
+
+func (s *followStore) unfollow(ctx context.Context, o core.BoundOrigin) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("slack: begin unfollow: %w", err)
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO follow_messages (app, team, channel, root, ts, event, actor, input, seed, state)
+		VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, 'revoked') ON CONFLICT DO NOTHING`,
+		append(followKey(o), o.Timestamp, o.Event, o.User)...)
+	if err != nil {
+		return fmt.Errorf("slack: record unfollow message: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("slack: check unfollow message: %w", err)
+	}
+	if count == 0 {
+		return nil
+	}
+	var newer bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM follow_messages
+		WHERE app=? AND team=? AND channel=? AND root=? AND seed=1 AND ts>? AND state='confirmed' AND receipt<>'')`,
+		append(followKey(o), o.Timestamp)...).Scan(&newer); err != nil {
+		return err
+	}
+	if !newer {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM followed_threads
+			WHERE app=? AND team=? AND channel=? AND root=?`, followKey(o)...); err != nil {
+			return fmt.Errorf("slack: revoke followed thread: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE follow_messages SET state='cancelled'
+		WHERE app=? AND team=? AND channel=? AND root=? AND state IN ('queued','reserved')
+ AND (ts<=? OR (seed=0 AND NOT ?))`, append(followKey(o), o.Timestamp, newer)...); err != nil {
+		return fmt.Errorf("slack: cancel follow messages: %w", err)
+	}
+	return tx.Commit()
+}
+
+// A separate SQLite write lease prevents two processes from recovering or
+// delivering the same queue. SQLite releases it when its process exits.
+func startFollowStore(ctx context.Context, path string) (*followStore, func() error, error) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack: resolve follow state directory: %w", err)
+	}
+	info, err := os.Stat(parent)
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack: inspect follow state directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, nil, fmt.Errorf("slack: follow state directory must be private")
+	}
+	path = filepath.Join(parent, filepath.Base(path))
+	db, err := openFollowDB(path + ".lease")
+	if err != nil {
+		return nil, nil, err
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("slack: acquire exclusive follow lease: %w", errors.Join(err, db.Close()))
+	}
+	unlock := func() error {
+		err := tx.Rollback()
+		if err == sql.ErrTxDone {
+			err = nil
+		}
+		return errors.Join(err, db.Close())
+	}
+	store, err := openFollowStore(path)
+	if err != nil {
+		return nil, nil, errors.Join(err, unlock())
+	}
+	if err := store.recoverReservations(ctx); err != nil {
+		return nil, nil, errors.Join(err, store.db.Close(), unlock())
+	}
+	return store, unlock, nil
+}
+
+func (s *followStore) pendingRoots(ctx context.Context, app, team string) ([]core.BoundOrigin, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT channel, root FROM follow_messages
+		WHERE app=? AND team=? AND state='queued'`, app, team)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var roots []core.BoundOrigin
+	for rows.Next() {
+		o := core.BoundOrigin{App: app, Team: team}
+		if err := rows.Scan(&o.Channel, &o.Thread); err != nil {
+			return nil, err
+		}
+		roots = append(roots, o)
+	}
+	return roots, rows.Err()
+}
+
+func (s *followStore) reserved(ctx context.Context, o core.BoundOrigin) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM follow_messages
+		WHERE app=? AND team=? AND channel=? AND root=? AND ts=? AND event=? AND state='reserved')`,
+		append(followKey(o), o.Timestamp, o.Event)...).Scan(&exists)
+	return exists, err
+}
+
+func (s *followStore) completeSilent(ctx context.Context, o core.BoundOrigin) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE follow_messages SET state='confirmed'
+		WHERE app=? AND team=? AND channel=? AND root=? AND ts=? AND event=? AND state='reserved'`,
+		append(followKey(o), o.Timestamp, o.Event)...)
+	if err != nil {
+		return fmt.Errorf("slack: record silent follow completion: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("slack: check silent follow completion: %w", err)
+	}
+	if count != 1 {
+		return fmt.Errorf("slack: silent follow completion requires one reservation")
+	}
+	return nil
+}
+
+type followContext struct {
+	Root  string `json:"thread"`
+	Input string `json:"message"`
+	Reply string `json:"reply,omitempty"`
+}
+
+// Only verified public-to-this-channel exchanges participate in retrieval.
+// DM, model drafts, and the owner agent's private history never enter this store.
+func (s *followStore) channelHistory(ctx context.Context, o core.BoundOrigin) ([]followContext, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		WITH history AS NOT MATERIALIZED (
+			SELECT m.root, substr(m.input, 1, 3000) AS input, CASE WHEN m.seed=0 THEN substr(m.final, 1, 3000) ELSE '' END AS final, m.rowid AS seq
+			FROM follow_messages m JOIN followed_threads f USING (app, team, channel, root)
+			WHERE m.app=? AND m.team=? AND m.channel=? AND m.state='confirmed'
+			AND NOT EXISTS (SELECT 1 FROM follow_messages v WHERE v.app=m.app AND v.team=m.team
+				AND v.channel=m.channel AND v.root=m.root AND v.state='revoked' AND v.ts >= m.ts)
+		)
+		SELECT root, input, final FROM (
+			SELECT * FROM (SELECT * FROM history WHERE root=? ORDER BY seq DESC LIMIT 5)
+			UNION ALL
+			SELECT * FROM (SELECT * FROM history WHERE root<>? ORDER BY seq DESC LIMIT 27)
+		) ORDER BY (root=?) DESC, seq DESC`, o.App, o.Team, o.Channel, o.Thread, o.Thread, o.Thread)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var history []followContext
+	for rows.Next() {
+		var turn followContext
+		if err := rows.Scan(&turn.Root, &turn.Input, &turn.Reply); err != nil {
+			return nil, err
+		}
+		history = append(history, turn)
+	}
+	return history, rows.Err()
+}
+
+func (s *followStore) recordEyes(ctx context.Context, o core.BoundOrigin) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO follow_eyes VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+		o.App, o.Team, o.Channel, o.Timestamp)
+	return err
+}
+
+func (s *followStore) forgetEyes(ctx context.Context, o core.BoundOrigin) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM follow_eyes WHERE app=? AND team=? AND channel=? AND ts=?`,
+		o.App, o.Team, o.Channel, o.Timestamp)
+	return err
+}
+
+func (s *followStore) pendingEyes(ctx context.Context, app, team string) ([]core.BoundOrigin, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT channel, ts FROM follow_eyes WHERE app=? AND team=?`, app, team)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var triggers []core.BoundOrigin
+	for rows.Next() {
+		o := core.BoundOrigin{App: app, Team: team}
+		if err := rows.Scan(&o.Channel, &o.Timestamp); err != nil {
+			return nil, err
+		}
+		triggers = append(triggers, o)
+	}
+	return triggers, rows.Err()
+}
+
+func (s *followStore) seedFiles(ctx context.Context, o core.BoundOrigin) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT file FROM follow_seed_files
+		WHERE app=? AND team=? AND channel=? AND ts=? ORDER BY rowid`,
+		o.App, o.Team, o.Channel, o.Timestamp)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var files []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		files = append(files, id)
+	}
+	return files, rows.Err()
+}
