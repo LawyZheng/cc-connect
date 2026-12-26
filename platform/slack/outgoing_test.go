@@ -119,6 +119,9 @@ func TestStrictMentionReplyRendersOutgoingMarkdown(t *testing.T) {
 	if strings.Contains(f.Get("text"), "| ---") {
 		t.Fatal("table delimiters leaked to fallback")
 	}
+	if err := validateStrictBlocks(q.Blocks); err != nil {
+		t.Fatalf("strict reply contains an unsafe structured block: %v", err)
+	}
 	saveOutgoingExample(t, "strict", q)
 }
 
