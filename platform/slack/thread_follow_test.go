@@ -522,3 +522,45 @@ func TestThreadFollowOwnerHistoryBoundsAndActor(t *testing.T) {
 		t.Fatalf("revoked or cancelled context returned: %+v, %v", history, err)
 	}
 }
+
+func TestSharedThreadHistoryExcludesOtherRootsAndPriorEpoch(t *testing.T) {
+	ctx := context.Background()
+	store, err := openFollowStore(filepath.Join(t.TempDir(), "follow.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.db.Close()
+	root := core.BoundOrigin{App: "ATEST", Team: "TTEST", Channel: "CTEST", Thread: "1000000000.000001", User: "UOWNER"}
+	record := func(o core.BoundOrigin, n int, seed bool, question, answer string) {
+		t.Helper()
+		o.Timestamp, o.Event = fmt.Sprintf("1000000000.%06d", n), fmt.Sprintf("EVC%d", n)
+		if ok, err := store.admit(ctx, o, question, seed); !ok || err != nil {
+			t.Fatalf("admit: %v", err)
+		}
+		if _, ok, err := store.reserve(ctx, o); !ok || err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		if err := store.completeFollowPost(ctx, o, answer, followReceipt{o.Channel, o.Thread, "1000000000.000100", "visible " + answer}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(root, 1, true, "old question", "old answer")
+	revoke := root
+	revoke.Timestamp, revoke.Event = "1000000000.000002", "EVREVOKE"
+	if err := store.unfollow(ctx, revoke); err != nil {
+		t.Fatal(err)
+	}
+	record(root, 3, true, "new question", "new answer")
+	other := root
+	other.Thread = "1000000000.000004"
+	record(other, 4, true, "OTHER ROOT", "OTHER ANSWER")
+	record(root, 5, false, "oversized input", "")
+	record(root, 7, false, "future question", "future answer")
+	trigger := root
+	trigger.User, trigger.Timestamp = "UCOWORKER", "1000000000.000006"
+	history, err := store.sharedThreadHistory(ctx, trigger)
+	if err != nil || len(history) != 1 ||
+		history[0].Question != "new question" || history[0].Answer != "visible new answer" {
+		t.Fatalf("mismatched shared context: %+v, %v", history, err)
+	}
+}

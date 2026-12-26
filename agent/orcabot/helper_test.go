@@ -10,11 +10,24 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestCancelRuntimeHelperClosesAuthenticatedSocket(t *testing.T) {
+	checkHelperSocketCancellation(t, operation{Action: "probe"})
+}
+
+func TestSharedLongPromptReachesPackagedHelperSocket(t *testing.T) {
+	checkHelperSocketCancellation(t, operation{
+		Action: "send", SharedChat: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		ID: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", Text: strings.Repeat("长", 6500),
+	})
+}
+
+func checkHelperSocketCancellation(t *testing.T, op operation) {
+	t.Helper()
 	if _, err := os.Stat(electron); os.IsNotExist(err) {
 		t.Skip("packaged Orca runtime is unavailable")
 	}
@@ -67,7 +80,7 @@ func TestCancelRuntimeHelperClosesAuthenticatedSocket(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := a.runHelper(ctx, operation{Action: "probe"})
+		_, err := a.runHelper(ctx, op)
 		result <- err
 	}()
 	select {

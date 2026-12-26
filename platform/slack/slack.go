@@ -94,6 +94,7 @@ type Platform struct {
 	socket            *socketmode.Client
 	handler           core.MessageHandler
 	boundIngress      core.BoundIngress
+	sharedReply       core.SharedReply
 	followConfig      *followConfig
 	rankFollowHistory core.ScopedHistoryRanker
 	follow            *followRuntime
@@ -202,6 +203,10 @@ func threadRootTS(threadTS, msgTS string) string {
 
 func (p *Platform) Name() string { return "slack" }
 
+func (p *Platform) SetSharedReply(agent core.SharedReply) {
+	p.sharedReply = agent
+}
+
 func (p *Platform) SetScopedHistoryRanker(rank core.ScopedHistoryRanker) {
 	p.rankFollowHistory = rank
 }
@@ -212,6 +217,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 
 func (p *Platform) start(handler core.MessageHandler, api string) error {
 	p.handler = handler
+	if p.followConfig != nil && len(p.followConfig.sharedChats) > 0 && p.sharedReply == nil {
+		return fmt.Errorf("slack: shared follow chats require a compatible agent")
+	}
 
 	p.client = slack.New(p.botToken,
 		slack.OptionAppLevelToken(p.appToken),

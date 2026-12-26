@@ -224,7 +224,15 @@ type followReceipt struct {
 }
 
 func (s *followStore) complete(ctx context.Context, o core.BoundOrigin, final string, receipt followReceipt) error {
-	if final == "" || receipt.wireText == "" || receipt.channel != o.Channel || receipt.root != o.Thread ||
+	if final == "" {
+		return fmt.Errorf("slack: incomplete follow reply")
+	}
+	return s.completeFollowPost(ctx, o, final, receipt)
+}
+
+// A transport notice has a verified receipt but supplies no model history.
+func (s *followStore) completeFollowPost(ctx context.Context, o core.BoundOrigin, final string, receipt followReceipt) error {
+	if receipt.wireText == "" || receipt.channel != o.Channel || receipt.root != o.Thread ||
 		!boundTimestamp.MatchString(receipt.timestamp) || receipt.timestamp <= o.Timestamp {
 		return fmt.Errorf("slack: incomplete follow delivery receipt")
 	}
@@ -237,8 +245,9 @@ func (s *followStore) complete(ctx context.Context, o core.BoundOrigin, final st
 	err = tx.QueryRowContext(ctx, `
 		UPDATE follow_messages SET state='confirmed', final=CASE WHEN seed THEN '' ELSE ? END, receipt=?
 		WHERE app=? AND team=? AND channel=? AND root=? AND ts=? AND event=? AND actor=? AND state='reserved'
+			AND (seed=0 OR ?<>'')
 		RETURNING seed`,
-		append(append([]any{final, receipt.timestamp}, followKey(o)...), o.Timestamp, o.Event, o.User)...).Scan(&seed)
+		append(append([]any{final, receipt.timestamp}, followKey(o)...), o.Timestamp, o.Event, o.User, final)...).Scan(&seed)
 	if err != nil {
 		return fmt.Errorf("slack: record follow receipt: %w", err)
 	}
@@ -428,6 +437,36 @@ func (s *followStore) ownerHistory(ctx context.Context, o core.BoundOrigin) ([]f
 			return nil, fmt.Errorf("slack: scan confirmed owner context: %w", err)
 		}
 		history = append(history, turn)
+	}
+	return history, rows.Err()
+}
+
+// Read complete, earlier visible exchanges from this root only. Seed replies
+// use the recorded wire answer and match the same verified Slack receipt.
+func (s *followStore) sharedThreadHistory(ctx context.Context, o core.BoundOrigin) ([]core.SharedExchange, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT input, answer FROM (
+			SELECT m.ts, substr(m.input, 1, 512) AS input,
+				substr(CASE WHEN m.seed=1 THEN a.answer ELSE m.final END, 1, 512) AS answer
+			FROM follow_messages m LEFT JOIN follow_owner_answers a USING (app, team, event, receipt)
+			WHERE m.app=? AND m.team=? AND m.channel=? AND m.root=? AND m.ts<?
+				AND m.state='confirmed' AND m.receipt<>'' AND m.input<>''
+				AND (m.seed=1 AND a.answer<>'' OR m.seed=0 AND m.final<>'')
+				AND NOT EXISTS (SELECT 1 FROM follow_messages v WHERE v.app=m.app AND v.team=m.team
+					AND v.channel=m.channel AND v.root=m.root AND v.state='revoked' AND v.ts>=m.ts)
+			ORDER BY m.ts DESC LIMIT 3
+		) ORDER BY ts`, append(followKey(o), o.Timestamp)...)
+	if err != nil {
+		return nil, fmt.Errorf("slack: read shared thread context: %w", err)
+	}
+	defer rows.Close()
+	var history []core.SharedExchange
+	for rows.Next() {
+		var exchange core.SharedExchange
+		if err := rows.Scan(&exchange.Question, &exchange.Answer); err != nil {
+			return nil, fmt.Errorf("slack: scan shared thread context: %w", err)
+		}
+		history = append(history, exchange)
 	}
 	return history, rows.Err()
 }

@@ -515,6 +515,8 @@ const (
 
 	MsgCommandTimeout MsgKey = "command_timeout"
 
+	MsgSharedInputTooLarge MsgKey = "shared_input_too_large"
+
 	MsgBannedWordBlocked MsgKey = "banned_word_blocked"
 	MsgCommandDisabled   MsgKey = "command_disabled"
 	MsgAdminRequired     MsgKey = "admin_required"
@@ -3364,6 +3366,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "🔒 命令 `%s` 需要管理員權限。請在配置中設定 `admin_from` 來授權使用者。",
 		LangJapanese:           "🔒 コマンド `%s` には管理者権限が必要です。設定で `admin_from` を設定してユーザーを承認してください。",
 		LangSpanish:            "🔒 El comando `%s` requiere privilegios de administrador. Configure `admin_from` en la configuración.",
+	},
+	MsgSharedInputTooLarge: {
+		LangEnglish:            "This message is too large for the bot to process. Please send a shorter request.",
+		LangChinese:            "这条消息过长，机器人无法处理。请发送较短的请求。",
+		LangTraditionalChinese: "這則訊息過長，機器人無法處理。請傳送較短的請求。",
+		LangJapanese:           "メッセージが長すぎて処理できません。短くして送信してください。",
+		LangSpanish:            "El mensaje es demasiado largo para el bot. Envía una solicitud más breve.",
 	},
 	MsgRateLimited: {
 		LangEnglish:            "⏳ You are sending messages too fast. Please wait a moment.",
