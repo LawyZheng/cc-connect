@@ -70,6 +70,11 @@ func openFollowStore(path string) (*followStore, error) {
 			seed INTEGER NOT NULL, final TEXT NOT NULL DEFAULT '', receipt TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (app, team, channel, ts), UNIQUE (app, team, event)
 		);
+		CREATE TABLE IF NOT EXISTS follow_delegated_mentions (
+			app TEXT NOT NULL, team TEXT NOT NULL, event TEXT NOT NULL,
+			sender_app TEXT NOT NULL, bot_id TEXT NOT NULL,
+			PRIMARY KEY (app, team, event)
+		);
 		CREATE TABLE IF NOT EXISTS follow_owner_answers (
 			app TEXT NOT NULL, team TEXT NOT NULL, event TEXT NOT NULL,
 			receipt TEXT NOT NULL, answer TEXT NOT NULL,
@@ -104,13 +109,29 @@ func (s *followStore) active(ctx context.Context, o core.BoundOrigin) (bool, err
 }
 
 // admit persists the complete input before a socket acknowledgment. Inactive
-// roots can only admit an explicitly authorized seed.
+// roots can admit an explicitly authorized seed or a delegated mention.
 func (s *followStore) admit(ctx context.Context, o core.BoundOrigin, input string, seed bool, files ...string) (bool, error) {
+	return s.admitTurn(ctx, followInput{origin: o, text: input, seed: seed, files: files})
+}
+
+func (s *followStore) admitTurn(ctx context.Context, input followInput) (bool, error) {
+	o := input.origin
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+	if input.delegated != nil && input.delegated.app != "" {
+		var recent bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM follow_messages m JOIN follow_delegated_mentions d USING (app, team, event)
+			WHERE m.app=? AND m.team=? AND m.channel=? AND m.root=? AND d.sender_app=?
+			AND abs(CAST(m.ts AS INTEGER)-CAST(? AS INTEGER)) < 7200
+		)`, append(followKey(o), input.delegated.app, o.Timestamp)...).Scan(&recent)
+		if err != nil || recent {
+			return false, err
+		}
+	}
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO follow_messages (app, team, channel, root, ts, event, actor, input, seed, state)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued'
@@ -121,7 +142,7 @@ func (s *followStore) admit(ctx context.Context, o core.BoundOrigin, input strin
 			WHERE app=? AND team=? AND channel=? AND root=? AND state='revoked' AND ts>=?
 		)
 		ON CONFLICT DO NOTHING`,
-		append(append(append(followKey(o), o.Timestamp, o.Event, o.User, input, seed, seed),
+		append(append(append(followKey(o), o.Timestamp, o.Event, o.User, input.text, input.seed, input.seed || input.delegated != nil),
 			followKey(o)...), append(followKey(o), o.Timestamp)...)...)
 	if err != nil {
 		return false, fmt.Errorf("slack: admit follow message: %w", err)
@@ -130,7 +151,13 @@ func (s *followStore) admit(ctx context.Context, o core.BoundOrigin, input strin
 	if err != nil || n != 1 {
 		return false, err
 	}
-	for _, file := range files {
+	if input.delegated != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO follow_delegated_mentions VALUES (?, ?, ?, ?, ?)`,
+			o.App, o.Team, o.Event, input.delegated.app, input.delegated.botID); err != nil {
+			return false, fmt.Errorf("slack: record delegated mention: %w", err)
+		}
+	}
+	for _, file := range input.files {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO follow_seed_files VALUES (?, ?, ?, ?, ?)`,
 			o.App, o.Team, o.Channel, o.Timestamp, file); err != nil {
 			return false, err
@@ -143,32 +170,48 @@ func (s *followStore) admit(ctx context.Context, o core.BoundOrigin, input strin
 }
 
 type followTurn struct {
-	origin core.BoundOrigin
-	input  string
-	seed   bool
+	origin    core.BoundOrigin
+	input     string
+	seed      bool
+	delegated *delegatedSender
 }
 
 // reserve takes the oldest admitted message for one root. A reservation is
 // durable and must never be retried after loss of the delivery outcome.
 func (s *followStore) reserve(ctx context.Context, root core.BoundOrigin) (followTurn, bool, error) {
+	return s.reserveTurn(ctx, root, false)
+}
+
+func (s *followStore) reserveTurn(ctx context.Context, root core.BoundOrigin, delegatedOnly bool) (followTurn, bool, error) {
 	turn := followTurn{origin: root}
+	var app, bot sql.NullString
 	err := s.db.QueryRowContext(ctx, `
 		UPDATE follow_messages SET state='reserved'
 		WHERE rowid=(
 			SELECT rowid FROM follow_messages
 			WHERE app=? AND team=? AND channel=? AND root=? AND state='queued'
+			  AND (NOT ? OR EXISTS (SELECT 1 FROM follow_delegated_mentions d
+			    WHERE d.app=follow_messages.app AND d.team=follow_messages.team AND d.event=follow_messages.event))
 			ORDER BY rowid LIMIT 1
 		) AND NOT EXISTS (
 			SELECT 1 FROM follow_messages
 			WHERE app=? AND team=? AND channel=? AND root=? AND state='reserved'
 		)
-		RETURNING ts, event, actor, input, seed`, append(followKey(root), followKey(root)...)...).
-		Scan(&turn.origin.Timestamp, &turn.origin.Event, &turn.origin.User, &turn.input, &turn.seed)
+		RETURNING ts, event, actor, input, seed,
+		  (SELECT sender_app FROM follow_delegated_mentions d
+		    WHERE d.app=follow_messages.app AND d.team=follow_messages.team AND d.event=follow_messages.event),
+		  (SELECT bot_id FROM follow_delegated_mentions d
+		    WHERE d.app=follow_messages.app AND d.team=follow_messages.team AND d.event=follow_messages.event)`,
+		append(append(followKey(root), delegatedOnly), followKey(root)...)...).
+		Scan(&turn.origin.Timestamp, &turn.origin.Event, &turn.origin.User, &turn.input, &turn.seed, &app, &bot)
 	if err == sql.ErrNoRows {
 		return followTurn{}, false, nil
 	}
 	if err != nil {
 		return followTurn{}, false, fmt.Errorf("slack: reserve follow turn: %w", err)
+	}
+	if app.Valid {
+		turn.delegated = &delegatedSender{app: app.String, botID: bot.String}
 	}
 	return turn, true, nil
 }
@@ -397,6 +440,7 @@ func (s *followStore) channelHistory(ctx context.Context, o core.BoundOrigin) ([
 			SELECT m.root, substr(m.input, 1, 3000) AS input, CASE WHEN m.seed=0 THEN substr(m.final, 1, 3000) ELSE '' END AS final, m.rowid AS seq
 			FROM follow_messages m JOIN followed_threads f USING (app, team, channel, root)
 			WHERE m.app=? AND m.team=? AND m.channel=? AND m.state='confirmed'
+			AND NOT EXISTS (SELECT 1 FROM follow_delegated_mentions d WHERE d.app=m.app AND d.team=m.team AND d.event=m.event)
 			AND NOT EXISTS (SELECT 1 FROM follow_messages v WHERE v.app=m.app AND v.team=m.team
 				AND v.channel=m.channel AND v.root=m.root AND v.state='revoked' AND v.ts >= m.ts)
 		)

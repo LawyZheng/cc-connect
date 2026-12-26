@@ -26,6 +26,8 @@ const anyMentionChannel = "*"
 
 type mentionPolicy struct {
 	app, team, dm, owner string
+	botUser, senderApp   string
+	guests               []string
 	channels, senders    []string
 	anyChannel           bool
 }
@@ -77,7 +79,7 @@ func validPolicyID(id, prefixes string) bool {
 }
 
 func parseMentionPolicy(opts map[string]any) (*mentionPolicy, error) {
-	keys := []string{"strict_app", "strict_team", "strict_dm", "strict_owner", "mention_channels", "mention_senders"}
+	keys := []string{"strict_app", "strict_team", "strict_dm", "strict_owner", "mention_channels", "mention_senders", "strict_bot_user", "mention_guest_senders", "mention_sender_app"}
 	enabled := false
 	for _, key := range keys {
 		_, exists := opts[key]
@@ -101,7 +103,20 @@ func parseMentionPolicy(opts map[string]any) (*mentionPolicy, error) {
 	if anyChannel && slices.ContainsFunc(senders, func(id string) bool { return id != owner }) {
 		return nil, errors.New(`slack: mention_channels = ["*"] requires mention_senders to list only strict_owner`)
 	}
-	return &mentionPolicy{app: app, team: team, dm: dm, owner: owner, channels: channels, senders: senders, anyChannel: anyChannel}, nil
+	guests, err := policyIDs(opts["mention_guest_senders"], "UW")
+	if err != nil || slices.Contains(guests, owner) || (len(guests) != 0 && len(senders) == 0) {
+		return nil, errors.New("slack: mention_guest_senders requires exact non-owner Slack user IDs and enabled mention channels")
+	}
+	botUser, _ := opts["strict_bot_user"].(string)
+	if _, set := opts["strict_bot_user"]; set && (!validPolicyID(botUser, "UW") || botUser == owner || slices.Contains(guests, botUser)) {
+		return nil, errors.New("slack: strict_bot_user must identify a distinct Slack bot user")
+	}
+	senderApp, _ := opts["mention_sender_app"].(string)
+	if _, set := opts["mention_sender_app"]; set && (!validPolicyID(senderApp, "A") || senderApp == app || len(senders) == 0) {
+		return nil, errors.New("slack: mention_sender_app requires a distinct Slack app and enabled mention channels")
+	}
+	return &mentionPolicy{app: app, team: team, dm: dm, owner: owner, channels: channels, senders: senders,
+		anyChannel: anyChannel, botUser: botUser, guests: guests, senderApp: senderApp}, nil
 }
 
 func (policy *mentionPolicy) allows(o core.BoundOrigin) bool {
@@ -147,10 +162,11 @@ func (p *Platform) verifyMentionBot(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	auth, err := p.client.AuthTestContext(ctx)
-	if err != nil || auth == nil || auth.TeamID != p.mentions.team || auth.BotID == "" || !validPolicyID(auth.UserID, "UW") {
+	if err != nil || auth == nil || auth.TeamID != p.mentions.team || auth.BotID == "" || !validPolicyID(auth.UserID, "UW") ||
+		auth.UserID == p.mentions.owner || (p.mentions.botUser != "" && auth.UserID != p.mentions.botUser) {
 		return errors.New("slack: strict mode could not verify the configured workspace and bot")
 	}
-	p.mentionBot = auth.UserID
+	p.mentionBot, p.mentionBotID = auth.UserID, auth.BotID
 	return nil
 }
 
@@ -167,15 +183,17 @@ func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) 
 		return nil, nil, "malformed_event"
 	}
 	var identity struct {
-		Team  string `json:"team"`
-		Files []struct {
+		Team       string          `json:"team"`
+		AppID      string          `json:"app_id"`
+		BotProfile json.RawMessage `json:"bot_profile"`
+		Files      []struct {
 			ID string `json:"id"`
 		} `json:"files"`
 	}
 	if json.Unmarshal(*cb.InnerEvent, &identity) != nil {
 		return nil, nil, "malformed_event"
 	}
-	if identity.Team != "" && identity.Team != cb.TeamID {
+	if identity.AppID != "" || presentJSON(identity.BotProfile) || (identity.Team != "" && identity.Team != cb.TeamID) {
 		return nil, nil, "foreign_team"
 	}
 	origin, text, valid := messageInput(data, withFiles)
@@ -191,6 +209,8 @@ func (p *Platform) strictInput(data slackevents.EventsAPIEvent, withFiles bool) 
 	switch {
 	case !core.AllowList(p.allowFrom, origin.User):
 		return nil, nil, "allow_from_denied"
+	case slices.Contains(p.mentions.guests, origin.User):
+		return nil, nil, "guest_requires_text_responder"
 	case origin.User == p.mentionBot:
 		return nil, nil, "self"
 	case !validPolicyID(origin.User, "UW"):
@@ -297,7 +317,21 @@ func (p *Platform) dispatchStrictEvent(data slackevents.EventsAPIEvent, payload 
 			p.handler(p, message)
 		}
 	}
-	if p.follow == nil {
+	if input, delegated := p.delegatedInput(data); delegated {
+		if p.follow == nil || input.delegated == nil {
+			ack()
+			return
+		}
+		p.follow.enqueue(followRoot{input.origin.Channel, input.origin.Thread}, func() {
+			if err := p.follow.admit(input); err != nil {
+				slog.Warn("slack: delegated mention admission unavailable")
+				return
+			}
+			ack()
+		})
+		return
+	}
+	if p.follow == nil || !p.followConfig.enabled {
 		legacy()
 		return
 	}
