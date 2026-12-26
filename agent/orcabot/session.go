@@ -82,6 +82,27 @@ func (a *sessionAgent) StartSession(ctx context.Context, id string) (core.AgentS
 	return s, nil
 }
 
+func (a *sessionAgent) RankPrivateContext(ctx context.Context, candidates []string) ([]int, error) {
+	if len(candidates) == 0 || len(candidates) > 32 {
+		return nil, errors.New("orcabot: invalid Home rank candidates")
+	}
+	r, err := a.backend.call(ctx, operation{Action: "rank_home", Candidates: candidates})
+	if err != nil {
+		return nil, err
+	}
+	if len(r.Order) != len(candidates) {
+		return nil, errors.New("orcabot: incomplete Home rank order")
+	}
+	seen := make([]bool, len(candidates))
+	for _, index := range r.Order {
+		if index < 0 || index >= len(candidates) || seen[index] {
+			return nil, errors.New("orcabot: invalid Home rank order")
+		}
+		seen[index] = true
+	}
+	return r.Order, nil
+}
+
 func (a *sessionAgent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
 	if a.ctx.Err() != nil {
 		return nil, context.Canceled

@@ -394,6 +394,32 @@ type AsyncRecoverablePlatform interface {
 // MessageHandler is called by platforms when a new message arrives.
 type MessageHandler func(p Platform, msg *Message)
 
+// FinalTextLifecycle signals cancellation and an engine exit without a final.
+type FinalTextLifecycle interface {
+	FinalTextContext() context.Context
+	FinishFinalText()
+}
+
+// FinalTextSink lets an authenticated ingress own final transport settlement.
+type FinalTextSink interface {
+	FinalTextOnly() bool
+	ConsumeFinalText(text string, silent bool)
+}
+
+// ScopedHistoryRanker reorders already shareable candidates using a private
+// session. Only candidate indices cross the boundary.
+type ScopedHistoryRanker func(ctx context.Context, sessionKey string, candidates []string) []int
+
+// PrivateContextRanker uses an agent's verified private context without
+// returning its contents to the caller.
+type PrivateContextRanker interface {
+	RankPrivateContext(ctx context.Context, candidates []string) ([]int, error)
+}
+
+type ScopedHistoryRankingPlatform interface {
+	SetScopedHistoryRanker(ScopedHistoryRanker)
+}
+
 // Agent abstracts an AI coding assistant (Claude Code, Cursor, Gemini CLI, etc.).
 // All agents must support persistent bidirectional sessions via StartSession.
 type Agent interface {

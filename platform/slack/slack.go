@@ -30,6 +30,39 @@ type replyContext struct {
 	timestamp string           // thread_ts for threading replies
 	msgTS     string           // ts of the message that triggered this turn (reaction target)
 	origin    core.BoundOrigin // set only by authenticated strict policy intake
+	final     *followFinal
+}
+
+func (rc replyContext) FinalTextOnly() bool { return rc.final != nil }
+
+type followFinal struct {
+	ctx    context.Context
+	once   sync.Once
+	result chan string
+}
+
+func (rc replyContext) FinalTextContext() context.Context {
+	if rc.final != nil {
+		return rc.final.ctx
+	}
+	return nil
+}
+
+func (rc replyContext) FinishFinalText() {
+	if rc.final != nil {
+		rc.final.once.Do(func() { close(rc.final.result) })
+	}
+}
+
+func (rc replyContext) ConsumeFinalText(text string, silent bool) {
+	rc.final.once.Do(func() {
+		if !silent {
+			rc.final.result <- text
+		} else {
+			rc.final.result <- ""
+		}
+		close(rc.final.result)
+	})
 }
 
 // reactionTS returns the timestamp reactions should target: the triggering
@@ -53,22 +86,26 @@ func (rc replyContext) mentionSource() string {
 }
 
 type Platform struct {
-	botToken         string
-	appToken         string
-	allowFrom        string
-	sessionScope     string // "user" (default) | "channel" | "thread"
-	client           *slack.Client
-	socket           *socketmode.Client
-	handler          core.MessageHandler
-	boundIngress     core.BoundIngress
-	mentions         *mentionPolicy
-	mentionBot       string
-	mentionDedupe    core.MessageDedup
-	sharedStatus     sharedStatusCache
-	cancel           context.CancelFunc
-	channelNameCache map[string]string
-	channelCacheMu   sync.RWMutex
-	userNameCache    sync.Map // userID -> display name
+	botToken          string
+	appToken          string
+	allowFrom         string
+	sessionScope      string // "user" (default) | "channel" | "thread"
+	client            *slack.Client
+	socket            *socketmode.Client
+	handler           core.MessageHandler
+	boundIngress      core.BoundIngress
+	followConfig      *followConfig
+	rankFollowHistory core.ScopedHistoryRanker
+	follow            *followRuntime
+	eventWG           sync.WaitGroup
+	mentions          *mentionPolicy
+	mentionBot        string
+	mentionDedupe     core.MessageDedup
+	sharedStatus      sharedStatusCache
+	cancel            context.CancelFunc
+	channelNameCache  map[string]string
+	channelCacheMu    sync.RWMutex
+	userNameCache     sync.Map // userID -> display name
 }
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -84,6 +121,10 @@ func New(opts map[string]any) (core.Platform, error) {
 	if err != nil {
 		return nil, err
 	}
+	followConfig, err := parseFollowConfig(opts, mentions)
+	if err != nil {
+		return nil, err
+	}
 	scope := normalizeSessionScope(opts["session_scope"], shareSessionInChannel)
 	if scope == "thread" {
 		slog.Warn("slack: session_scope=thread gives each Slack thread its own session; " +
@@ -95,6 +136,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		appToken:         appToken,
 		allowFrom:        allowFrom,
 		mentions:         mentions,
+		followConfig:     followConfig,
 		sessionScope:     scope,
 		channelNameCache: make(map[string]string),
 	}, nil
@@ -159,12 +201,20 @@ func threadRootTS(threadTS, msgTS string) string {
 
 func (p *Platform) Name() string { return "slack" }
 
+func (p *Platform) SetScopedHistoryRanker(rank core.ScopedHistoryRanker) {
+	p.rankFollowHistory = rank
+}
+
 func (p *Platform) Start(handler core.MessageHandler) error {
+	return p.start(handler, slackAPIEndpoint())
+}
+
+func (p *Platform) start(handler core.MessageHandler, api string) error {
 	p.handler = handler
 
 	p.client = slack.New(p.botToken,
 		slack.OptionAppLevelToken(p.appToken),
-		apiEndpointOption(),
+		slack.OptionAPIURL(api),
 	)
 	if p.mentions != nil {
 		if p.boundIngress != nil {
@@ -177,14 +227,27 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	p.socket = socketmode.New(p.client)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	if p.followConfig != nil {
+		follow, err := p.startFollow(ctx, api)
+		if err != nil {
+			cancel()
+			return err
+		}
+		p.follow = follow
+	}
 	p.cancel = cancel
 
+	p.eventWG.Add(1)
 	go func() {
+		defer p.eventWG.Done()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case evt := <-p.socket.Events:
+			case evt, ok := <-p.socket.Events:
+				if !ok {
+					return
+				}
 				p.handleEvent(evt)
 			}
 		}
@@ -568,6 +631,9 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
+	if rc.FinalTextOnly() {
+		return nil
+	}
 	_, _, err := p.postText(ctx, rc, content, false)
 	if err != nil {
 		return fmt.Errorf("slack: send: %w", err)
@@ -584,6 +650,9 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
+	if rc.FinalTextOnly() {
+		return nil
+	}
 	_, _, err := p.postText(ctx, rc, content, false)
 	if err != nil {
 		return fmt.Errorf("slack: send: %w", err)
@@ -598,7 +667,7 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 	if !ok {
 		return fmt.Errorf("slack: SendImage: invalid reply context type %T", rctx)
 	}
-	if !p.verifiedReply(rc) {
+	if rc.FinalTextOnly() || !p.verifiedReply(rc) {
 		return fmt.Errorf("slack: image destination not authorized")
 	}
 
@@ -645,7 +714,7 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 	if !ok {
 		return fmt.Errorf("slack: SendFile: invalid reply context type %T", rctx)
 	}
-	if !p.verifiedReply(rc) {
+	if rc.FinalTextOnly() || !p.verifiedReply(rc) {
 		return fmt.Errorf("slack: file destination not authorized")
 	}
 
@@ -794,7 +863,7 @@ func (p *Platform) FormattingInstructions() string {
 // All reactions are removed when the returned stop function is called.
 func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	rc, ok := rctx.(replyContext)
-	if !ok || rc.channel == "" || rc.reactionTS() == "" {
+	if !ok || rc.FinalTextOnly() || rc.channel == "" || rc.reactionTS() == "" {
 		return func() {}
 	}
 
@@ -872,6 +941,10 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 func (p *Platform) Stop() error {
 	if p.cancel != nil {
 		p.cancel()
+	}
+	p.eventWG.Wait()
+	if p.follow != nil {
+		return p.follow.close()
 	}
 	return nil
 }

@@ -100,13 +100,20 @@ func TestNormalAgentLifecycle(t *testing.T) {
 	if second.(core.AgentSessionCanceller).CancelTurn() == nil {
 		t.Fatal("unrelated lease cancelled the active turn")
 	}
+	secondSend := make(chan error, 1)
+	go func() { secondSend <- second.Send("two", nil, nil) }()
+	select {
+	case err := <-secondSend:
+		t.Fatalf("second turn bypassed the busy verified Home: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
 	if err := first.(core.AgentSessionCanceller).CancelTurn(); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-firstSend; err == nil {
 		t.Fatal("cancelled native turn returned as a success")
 	}
-	if err := second.Send("two", nil, nil); err != nil {
+	if err := <-secondSend; err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -140,8 +147,12 @@ run(request, fake(multiAssistantPage(), "own", request.id))
   .then(result => console.log(JSON.stringify(result)))
   .catch(err => { console.error(err); process.exitCode = 1; });`
 	helperPath := writeProofTestHelper(t)
-	for _, media := range []bool{false, true} {
-		t.Run(fmt.Sprintf("media=%t", media), func(t *testing.T) {
+	for _, mode := range []struct {
+		name      string
+		media, dm bool
+	}{{"thread", false, false}, {"thread_media", true, false}, {"owner_dm", false, true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			media := mode.media
 			const locator = "Slack source: channel_id=CTEST thread_ts=1797867916.968689 message_ts=1797869184.508599"
 			const root = "1797867916.968689"
 			current := "Please answer the question."
@@ -157,7 +168,11 @@ run(request, fake(multiAssistantPage(), "own", request.id))
 				case "probe":
 					return helperResult{Status: "ready"}, nil
 				case "send", "media_prepare":
-					assertSameTurnGuidance(t, req.Text, locator+"\n"+current)
+					expected := locator + "\n" + current
+					if mode.dm {
+						expected = current
+					}
+					assertSameTurnGuidance(t, req.Text, expected)
 					if (req.Action == "media_prepare") != media {
 						t.Error("request content or submission path changed")
 					}
@@ -208,14 +223,21 @@ run(request, fake(multiAssistantPage(), "own", request.id))
 				Platform: "slack", SessionKey: "slack:CTEST:UTEST", UserID: "UTEST", MessageID: "1797869184.508599",
 				Content: input, ExtraContent: locator, ReplyCtx: root,
 			}
+			target := root
+			if mode.dm {
+				target = ""
+				msg.SessionKey = "slack:DTEST:UTEST"
+				msg.ExtraContent = ""
+				msg.ReplyCtx = target
+			}
 			if media {
 				msg.Files = []core.FileAttachment{{FileName: "example.txt", MimeType: "text/plain", Data: []byte("attachment")}}
 			}
 			engine.ReceiveMessage(sink, msg)
 			select {
 			case reply := <-sink.replies:
-				if sends.Load() != 1 || reply != (threadDelivery{root, "terminal answer"}) {
-					t.Fatalf("got %d submissions and reply %+v, want one terminal answer at %s", sends.Load(), reply, root)
+				if sends.Load() != 1 || reply != (threadDelivery{target, "terminal answer"}) {
+					t.Fatalf("got %d submissions and reply %+v, want one terminal answer at %s", sends.Load(), reply, target)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the terminal answer did not reach the reply sink")

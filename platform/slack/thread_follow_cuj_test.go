@@ -1,0 +1,609 @@
+package slack
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/chenhg5/cc-connect/core"
+	"github.com/gorilla/websocket"
+)
+
+type followTestPlatform struct {
+	*Platform
+	api string
+}
+
+func (p followTestPlatform) Start(handler core.MessageHandler) error {
+	return p.start(handler, p.api)
+}
+
+type followTestAgent struct {
+	prompts      chan string
+	preferred    atomic.Bool
+	ownerRelease <-chan struct{}
+}
+
+func (a *followTestAgent) Name() string { return "follow-test" }
+func (a *followTestAgent) Stop() error  { return nil }
+func (a *followTestAgent) ListSessions(context.Context) ([]core.AgentSessionInfo, error) {
+	return nil, nil
+}
+func (a *followTestAgent) RankPrivateContext(_ context.Context, candidates []string) ([]int, error) {
+	homeOnly := "alpha HOME_ONLY_CANARY"
+	if a.preferred.Load() {
+		homeOnly = "beta HOME_ONLY_CANARY"
+	}
+	order := make([]int, 0, len(candidates))
+	for i, value := range candidates {
+		if strings.Contains(homeOnly, strings.Fields(value)[0]) {
+			order = append(order, i)
+		}
+	}
+	for i := range candidates {
+		if !slices.Contains(order, i) {
+			order = append(order, i)
+		}
+	}
+	return order, nil
+}
+
+func (a *followTestAgent) StartSession(context.Context, string) (core.AgentSession, error) {
+	return &followTestSession{agent: a, events: make(chan core.Event, 4)}, nil
+}
+
+type followTestSession struct {
+	agent   *followTestAgent
+	events  chan core.Event
+	stopped atomic.Bool
+}
+
+func (s *followTestSession) Send(prompt string, _ []core.ImageAttachment, _ []core.FileAttachment) error {
+	s.agent.prompts <- prompt
+	if strings.Contains(prompt, "slow explicit owner") {
+		<-s.agent.ownerRelease
+	}
+	if strings.Contains(prompt, "fail explicit owner") {
+		return fmt.Errorf("synthetic send failure")
+	}
+	response := "owner tool final"
+	if strings.Contains(prompt, "DM_PRIVATE_CANARY") {
+		response = "owner DM final"
+	} else {
+		s.events <- core.Event{Type: core.EventToolUse, ToolName: "synthetic_owner_tool"}
+		s.events <- core.Event{Type: core.EventText, Content: "draft must not post"}
+	}
+	s.events <- core.Event{Type: core.EventResult, Done: true, Content: response}
+	return nil
+}
+
+func (*followTestSession) RespondPermission(string, core.PermissionResult) error { return nil }
+func (s *followTestSession) Events() <-chan core.Event                           { return s.events }
+func (*followTestSession) CurrentSessionID() string                              { return "synthetic-session" }
+func (s *followTestSession) Alive() bool                                         { return !s.stopped.Load() }
+func (s *followTestSession) Close() error                                        { s.stopped.Store(true); return nil }
+
+type followCall struct {
+	method, channel, root, trigger, text string
+}
+
+type followFixture struct {
+	t                                                    *testing.T
+	api                                                  *httptest.Server
+	socket                                               chan *websocket.Conn
+	calls                                                chan followCall
+	auditMu                                              sync.Mutex
+	audit                                                []followCall
+	stalled                                              chan struct{}
+	release                                              chan struct{}
+	revoking                                             chan struct{}
+	releaseRevoking                                      chan struct{}
+	unblockRevoking                                      sync.Once
+	unblock                                              sync.Once
+	inference                                            chan string
+	sequence                                             atomic.Int64
+	metadataSeen, metadataRelease, postSeen, postRelease chan struct{}
+	base                                                 time.Time
+}
+
+func newFollowFixture(t *testing.T) *followFixture {
+	f := &followFixture{t: t, socket: make(chan *websocket.Conn, 4), calls: make(chan followCall, 128),
+		stalled: make(chan struct{}), release: make(chan struct{}), revoking: make(chan struct{}), releaseRevoking: make(chan struct{}), inference: make(chan string, 32),
+		base: time.Now().Add(-time.Second)}
+	f.api = httptest.NewServer(http.HandlerFunc(f.handle))
+	t.Cleanup(f.api.Close)
+	t.Cleanup(func() {
+		f.unblock.Do(func() { close(f.release) })
+		f.unblockRevoking.Do(func() { close(f.releaseRevoking) })
+	})
+	return f
+}
+
+func (f *followFixture) timestamp(offset int64) string {
+	return fmt.Sprintf("%d.%06d", f.base.Unix(), offset)
+}
+
+func (f *followFixture) record(call followCall) {
+	f.auditMu.Lock()
+	f.audit = append(f.audit, call)
+	f.auditMu.Unlock()
+	f.calls <- call
+}
+
+func (f *followFixture) handle(w http.ResponseWriter, req *http.Request) {
+	write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	switch req.URL.Path {
+	case "/apps.connections.open":
+		write(map[string]any{"ok": true, "url": "ws" + strings.TrimPrefix(f.api.URL, "http") + "/ws"})
+	case "/ws":
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		conn, err := upgrader.Upgrade(w, req, nil)
+		if err == nil {
+			_ = conn.WriteJSON(map[string]any{"type": "hello"})
+			f.socket <- conn
+		}
+	case "/auth.test":
+		write(map[string]any{"ok": true, "team_id": "TTEST", "user_id": "UBOT", "bot_id": "BTEST"})
+	case "/users.info":
+		user := req.FormValue("user")
+		team := "TTEST"
+		if user == "UFOREIGN" {
+			team = "TOUTSIDE"
+		}
+		write(map[string]any{"ok": true, "user": map[string]any{"id": user, "team_id": team, "is_bot": user == "UAPP"}})
+	case "/conversations.info":
+		channel := req.FormValue("channel")
+		if f.metadataSeen != nil && channel == "CSLOW" {
+			select {
+			case f.metadataSeen <- struct{}{}:
+			default:
+			}
+			select {
+			case <-f.metadataRelease:
+			case <-req.Context().Done():
+				return
+			}
+		}
+		write(map[string]any{"ok": true, "channel": map[string]any{
+			"id": channel, "is_channel": true, "is_member": true, "is_ext_shared": channel == "CEXT",
+		}})
+	case "/reactions.add", "/reactions.remove":
+		f.record(followCall{method: req.URL.Path, channel: req.FormValue("channel"),
+			trigger: req.FormValue("timestamp"), text: req.FormValue("name")})
+		write(map[string]any{"ok": true})
+	case "/chat.postMessage":
+		var values struct {
+			Channel string `json:"channel"`
+			Root    string `json:"thread_ts"`
+			Text    string `json:"text"`
+		}
+		if req.Header.Get("Content-Type") == "application/json" {
+			if err := json.NewDecoder(req.Body).Decode(&values); err != nil {
+				f.t.Error(err)
+			}
+		} else {
+			values.Channel, values.Root, values.Text = req.FormValue("channel"), req.FormValue("thread_ts"), req.FormValue("text")
+		}
+		f.record(followCall{method: req.URL.Path, channel: values.Channel, root: values.Root, text: values.Text})
+		if f.postSeen != nil && strings.Contains(values.Text, "hold post") {
+			f.postSeen <- struct{}{}
+			select {
+			case <-f.postRelease:
+			case <-req.Context().Done():
+				return
+			}
+		}
+		ts := f.timestamp(10000 + f.sequence.Add(1))
+		root := values.Root
+		if strings.Contains(values.Text, "uncertain") {
+			root = f.timestamp(998)
+		}
+		write(map[string]any{"ok": true, "channel": values.Channel, "ts": ts,
+			"message": map[string]any{"ts": ts, "thread_ts": root, "user": "UBOT", "text": strings.ReplaceAll(values.Text, "\r\n", "\n")}})
+	case "/v1/chat/completions":
+		var body struct {
+			Model    string                    `json:"model"`
+			Messages []followCompletionMessage `json:"messages"`
+			Tools    json.RawMessage           `json:"tools"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || len(body.Messages) != 2 ||
+			body.Model != "synthetic" || len(body.Tools) != 0 || req.Header.Get("Authorization") != "" {
+			f.t.Error("completion authority or schema changed")
+			w.WriteHeader(400)
+			return
+		}
+		var content struct {
+			Trigger string `json:"trigger"`
+		}
+		_ = json.Unmarshal([]byte(body.Messages[1].Content), &content)
+		prompt := body.Messages[1].Content
+		f.inference <- prompt
+		if strings.Contains(prompt, "HOME_ONLY_CANARY") || strings.Contains(prompt, "DM_PRIVATE_CANARY") || strings.Contains(prompt, "CROSS_CHANNEL_CANARY") ||
+			strings.Contains(prompt, "DENIED_FACT_CANARY") || strings.Contains(prompt, "owner tool final") {
+			f.t.Error("private data entered the completion request")
+		}
+		action, text := "reply", "follow reply: "+content.Trigger
+		switch content.Trigger {
+		case "stall":
+			close(f.stalled)
+			select {
+			case <-f.release:
+			case <-req.Context().Done():
+				return
+			}
+		case "revoke pending":
+			close(f.revoking)
+			select {
+			case <-f.releaseRevoking:
+			case <-req.Context().Done():
+				return
+			}
+		case "beta release after restart":
+			text += "\r\nsecond line"
+		case "thanks":
+			action, text = "thanks", ""
+		case "read this":
+			action, text = "informational", ""
+		case "ambient aside":
+			action, text = "silent", ""
+		case "invalid tool":
+			write(map[string]any{"choices": []any{map[string]any{"finish_reason": "tool_calls",
+				"message": map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"name": "owner_tool"}}}}}})
+			return
+		}
+		answer, _ := json.Marshal(map[string]string{"action": action, "text": text})
+		write(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop",
+			"message": map[string]any{"role": "assistant", "content": string(answer)}}}})
+	default:
+		f.t.Errorf("unexpected Slack request %s", req.URL.Path)
+		w.WriteHeader(404)
+	}
+}
+
+func (f *followFixture) connect(opts map[string]any, agent core.Agent) (*Platform, *core.Engine, *websocket.Conn) {
+	f.t.Helper()
+	raw, err := New(opts)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	p := raw.(*Platform)
+	engine := core.NewEngine("follow-cuj", agent, []core.Platform{followTestPlatform{p, f.api.URL + "/"}},
+		filepath.Join(f.t.TempDir(), "engine.json"), core.LangEnglish)
+	if err := engine.Start(); err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = engine.Stop() })
+	select {
+	case socket := <-f.socket:
+		f.t.Cleanup(func() { _ = socket.Close() })
+		return p, engine, socket
+	case <-time.After(5 * time.Second):
+		f.t.Fatal("Socket Mode connection was never established")
+		return nil, nil, nil
+	}
+}
+
+func (f *followFixture) send(socket *websocket.Conn, seq, root int64, eventID, channel, user, text, kind string) {
+	f.t.Helper()
+	f.ack(socket, f.write(socket, seq, root, eventID, channel, user, text, kind))
+}
+
+func (f *followFixture) write(socket *websocket.Conn, seq, root int64, eventID, channel, user, text, kind string) string {
+	f.t.Helper()
+	ev := map[string]any{"type": kind, "channel": channel, "user": user, "text": text, "ts": f.timestamp(seq)}
+	if kind == "thread_broadcast" {
+		ev["type"], ev["subtype"] = "message", kind
+		kind = "message"
+	}
+	if kind == "message" {
+		ev["channel_type"] = "channel"
+		if strings.HasPrefix(channel, "D") {
+			ev["channel_type"] = "im"
+		}
+	}
+	if root != 0 {
+		ev["thread_ts"] = f.timestamp(root)
+	}
+	frame := map[string]any{"type": "events_api", "envelope_id": fmt.Sprintf("ENV%d%s", seq, eventID),
+		"payload": map[string]any{"type": "event_callback", "api_app_id": "ATEST", "team_id": "TTEST", "event_id": eventID, "event": ev,
+			"is_ext_shared_channel": channel == "CEXT"}}
+	_ = socket.SetWriteDeadline(time.Now().Add(4 * time.Second))
+	if err := socket.WriteJSON(frame); err != nil {
+		f.t.Fatal(err)
+	}
+	return frame["envelope_id"].(string)
+}
+
+func (f *followFixture) ack(socket *websocket.Conn, expected string) {
+	f.t.Helper()
+	_ = socket.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var ack struct {
+		ID string `json:"envelope_id"`
+	}
+	if err := socket.ReadJSON(&ack); err != nil || ack.ID != expected {
+		f.t.Fatalf("Socket Mode acknowledgement %+v, %v", ack, err)
+	}
+}
+
+func followWait[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for observed event")
+		var zero T
+		return zero
+	}
+}
+
+func (f *followFixture) post(channel, root, content string) {
+	f.t.Helper()
+	for {
+		call := followWait(f.t, f.calls)
+		if call.method != "/chat.postMessage" {
+			continue
+		}
+		if call.channel != channel || call.root != root || !strings.Contains(call.text, content) {
+			f.t.Fatalf("unexpected post %+v, wanted %s %s %q", call, channel, root, content)
+		}
+		return
+	}
+}
+
+func waitFollowState(t *testing.T, p *Platform, seq string, want string) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		var state string
+		if err := p.follow.store.db.QueryRow("SELECT state FROM follow_messages WHERE ts=?", seq).Scan(&state); err == nil && state == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("follow message %s did not reach %s", seq, want)
+}
+
+func (f *followFixture) options() map[string]any {
+	t := f.t
+	dir, err := os.MkdirTemp(t.TempDir(), "follow-state-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{
+		"bot_token": "synthetic-slack", "app_token": "synthetic-app", "allow_from": "UOWNER",
+		"strict_app": "ATEST", "strict_team": "TTEST", "strict_owner": "UOWNER", "strict_dm": "DTEST",
+		"mention_channels": []any{"CONE", "CTWO", "CSLOW", "CEXT"}, "mention_senders": []any{"UOWNER"},
+		"thread_follow": true, "thread_follow_database": filepath.Join(dir, "follow.db"),
+		"thread_follow_model_url": f.api.URL + "/v1", "thread_follow_model": "synthetic",
+	}
+}
+
+func TestCUJ_S1_SlackFollowSocketIsolationAndRestart(t *testing.T) {
+	f := newFollowFixture(t)
+	opts := f.options()
+	agent := &followTestAgent{prompts: make(chan string, 16)}
+	p, engine, socket := f.connect(opts, agent)
+	f.send(socket, 1, 0, "EVSEEDA", "CONE", "UOWNER", "<@UBOT> alpha release", "app_mention")
+	var durable int
+	if err := p.follow.store.db.QueryRow("SELECT COUNT(*) FROM follow_messages WHERE ts=?", f.timestamp(1)).Scan(&durable); err != nil || durable != 1 {
+		t.Fatalf("seed ack preceded durable admission: %d %v", durable, err)
+	}
+	f.send(socket, 1, 0, "EVDUALSEEDA", "CONE", "UOWNER", "<@UBOT> alpha release", "message")
+	f.post("CONE", f.timestamp(1), "owner tool final")
+	waitFollowState(t, p, f.timestamp(1), "confirmed")
+	if prompt := followWait(t, agent.prompts); !strings.Contains(prompt, "alpha release") {
+		t.Fatalf("seed bypassed owner engine: %s", prompt)
+	}
+	f.send(socket, 2, 0, "EVSEEDB", "CONE", "UOWNER", "<@UBOT> beta release", "message")
+	f.post("CONE", f.timestamp(2), "owner tool final")
+	waitFollowState(t, p, f.timestamp(2), "confirmed")
+	_ = followWait(t, agent.prompts)
+	f.send(socket, 3, 0, "EVSEEDX", "CTWO", "UOWNER", "<@UBOT> CROSS_CHANNEL_CANARY release", "app_mention")
+	f.post("CTWO", f.timestamp(3), "owner tool final")
+	waitFollowState(t, p, f.timestamp(3), "confirmed")
+	_ = followWait(t, agent.prompts)
+
+	f.send(socket, 4, 1, "EVSLOW", "CONE", "UCOWORKER", "stall", "message")
+	followWait(t, f.stalled)
+	f.send(socket, 5, 1, "EVNEXT", "CONE", "UOWNER", "next in A", "message")
+	f.send(socket, 6, 2, "EVFAST", "CONE", "UCOWORKER", "beta release", "message")
+	f.post("CONE", f.timestamp(2), "follow reply: beta release")
+	f.send(socket, 7, 0, "EVDM", "DTEST", "UOWNER", "DM_PRIVATE_CANARY beta", "message")
+	f.post("DTEST", "", "owner DM final")
+	_ = followWait(t, agent.prompts)
+	f.unblock.Do(func() { close(f.release) })
+	f.post("CONE", f.timestamp(1), "follow reply: stall")
+	f.post("CONE", f.timestamp(1), "follow reply: next in A")
+	waitFollowState(t, p, f.timestamp(5), "confirmed")
+
+	f.send(socket, 8, 2, "EVINFORMATIONAL", "CONE", "UCOWORKER", "read this", "thread_broadcast")
+	waitFollowState(t, p, f.timestamp(8), "confirmed")
+	for {
+		call := followWait(t, f.calls)
+		if call.trigger != f.timestamp(8) {
+			continue
+		}
+		if call.method != "/reactions.add" || call.text != "heavy_check_mark" {
+			t.Fatalf("informational acknowledgement %+v", call)
+		}
+		break
+	}
+	f.send(socket, 9, 2, "EVTHANKS", "CONE", "UCOWORKER", "thanks", "message")
+	call := followWait(t, f.calls)
+	if call.trigger != f.timestamp(9) || call.method != "/reactions.add" || call.text != "+1" {
+		t.Fatalf("thanks acknowledgement %+v", call)
+	}
+	f.send(socket, 10, 2, "EVSILENT", "CONE", "UCOWORKER", "ambient aside", "message")
+	waitFollowState(t, p, f.timestamp(10), "confirmed")
+	f.send(socket, 11, 2, "EVINVALID", "CONE", "UCOWORKER", "invalid tool", "message")
+	waitFollowState(t, p, f.timestamp(11), "uncertain")
+	f.send(socket, 12, 2, "EVWRONGTEAM", "CONE", "UFOREIGN", "ambient", "message")
+	f.send(socket, 13, 2, "EVBOT", "CONE", "UAPP", "ambient", "message")
+	f.send(socket, 14, 2, "EVUNAUTHORIZED", "CONE", "UCOWORKER", "/unfollow", "message")
+	f.send(socket, 15, 2, "EVUNCERTAIN", "CONE", "UCOWORKER", "uncertain", "message")
+	f.post("CONE", f.timestamp(2), "follow reply: uncertain")
+	waitFollowState(t, p, f.timestamp(15), "uncertain")
+	if err := engine.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	_ = socket.Close()
+	p, _, socket = f.connect(opts, agent)
+	f.send(socket, 15, 2, "EVUNCERTAINRETRY", "CONE", "UCOWORKER", "uncertain", "message")
+	f.send(socket, 16, 2, "EVRESTART", "CONE", "UCOWORKER", "beta release after restart", "message")
+	f.post("CONE", f.timestamp(2), "follow reply: beta release after restart")
+	waitFollowState(t, p, f.timestamp(16), "confirmed")
+	f.send(socket, 17, 2, "EVPENDINGREVOKE", "CONE", "UCOWORKER", "revoke pending", "message")
+	followWait(t, f.revoking)
+	f.send(socket, 18, 2, "EVQUEUEDREVOKE", "CONE", "UCOWORKER", "cancel this queued reply", "message")
+	f.send(socket, 19, 2, "EVREVOKE", "CONE", "UOWNER", "/unfollow", "message")
+	waitFollowState(t, p, f.timestamp(19), "revoked")
+	waitFollowState(t, p, f.timestamp(17), "cancelled")
+	waitFollowState(t, p, f.timestamp(18), "cancelled")
+	f.unblockRevoking.Do(func() { close(f.releaseRevoking) })
+	f.send(socket, 20, 2, "EVAFTERREVOKE", "CONE", "UCOWORKER", "should not answer", "message")
+	if err := p.follow.store.db.QueryRow("SELECT COUNT(*) FROM follow_messages WHERE ts=?", f.timestamp(20)).Scan(&durable); err != nil || durable != 0 {
+		t.Fatalf("revoked thread admitted a message: %d %v", durable, err)
+	}
+	f.send(socket, 21, 1, "EVAFTERRETRIEVAL", "CONE", "UCOWORKER", "beta release continue", "message")
+	f.post("CONE", f.timestamp(1), "follow reply: beta release continue")
+	waitFollowState(t, p, f.timestamp(21), "confirmed")
+	var positive, revoked, informational bool
+	for len(f.inference) > 0 {
+		prompt := <-f.inference
+		if strings.Contains(prompt, `"trigger":"beta release"`) {
+			positive = strings.Contains(prompt, "alpha release")
+		}
+		if strings.Contains(prompt, `"trigger":"thanks"`) {
+			informational = strings.Contains(prompt, `"message":"read this"`)
+		}
+		if strings.Contains(prompt, `"trigger":"beta release continue"`) {
+			revoked = strings.Contains(prompt, "beta release after restart") || strings.Contains(prompt, `"message":"beta release"`)
+		}
+	}
+	if !positive || revoked || !informational {
+		t.Fatalf("related context selection: found same-channel candidate=%v, revoked candidate=%v, informational context=%v", positive, revoked, informational)
+	}
+	f.auditMu.Lock()
+	defer f.auditMu.Unlock()
+	posts := 0
+	reactions := map[string][]string{}
+	for _, call := range f.audit {
+		if call.method == "/chat.postMessage" {
+			posts++
+		} else if call.channel == "CONE" || call.channel == "CTWO" {
+			reactions[call.trigger] = append(reactions[call.trigger], call.method+" "+call.text)
+		}
+	}
+	if posts != 10 {
+		t.Fatalf("unexpected post count %d, audit %+v", posts, f.audit)
+	}
+	for index, want := range map[int64]string{
+		1: "/reactions.add eyes,/reactions.remove eyes",
+		2: "/reactions.add eyes,/reactions.remove eyes",
+		3: "/reactions.add eyes,/reactions.remove eyes",
+		8: "/reactions.add heavy_check_mark", 9: "/reactions.add +1",
+		4: "", 5: "", 6: "", 10: "", 11: "", 12: "", 13: "", 14: "", 15: "", 16: "", 17: "", 18: "", 19: "", 20: "", 21: "",
+	} {
+		if got := strings.Join(reactions[f.timestamp(index)], ","); got != want {
+			t.Fatalf("reactions on %d = %q, want %q", index, got, want)
+		}
+	}
+}
+
+func TestCUJ_S3_SlackFollowSocketBarriersAndHomeRanking(t *testing.T) {
+	f := newFollowFixture(t)
+	f.metadataSeen, f.metadataRelease = make(chan struct{}, 1), make(chan struct{})
+	f.postSeen, f.postRelease = make(chan struct{}, 1), make(chan struct{})
+	releaseOwner := make(chan struct{})
+	defer func() {
+		for _, release := range []chan struct{}{f.metadataRelease, f.postRelease, releaseOwner} {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}
+	}()
+	agent := &followTestAgent{prompts: make(chan string, 16), ownerRelease: releaseOwner}
+	p, _, socket := f.connect(f.options(), agent)
+	metadata := f.write(socket, 1, 0, "EVMETA", "CSLOW", "UOWNER", "<@UBOT> metadata seed", "app_mention")
+	followWait(t, f.metadataSeen)
+	f.send(socket, 2, 0, "EVFAST", "CONE", "UOWNER", "<@UBOT> alpha release", "app_mention")
+	f.post("CONE", f.timestamp(2), "owner tool final")
+	waitFollowState(t, p, f.timestamp(2), "confirmed")
+	close(f.metadataRelease)
+	f.ack(socket, metadata)
+	f.post("CSLOW", f.timestamp(1), "owner tool final")
+	waitFollowState(t, p, f.timestamp(1), "confirmed")
+	f.send(socket, 3, 0, "EVBETA", "CONE", "UOWNER", "<@UBOT> beta release", "app_mention")
+	f.post("CONE", f.timestamp(3), "owner tool final")
+	waitFollowState(t, p, f.timestamp(3), "confirmed")
+	f.send(socket, 4, 0, "EVGAMMA", "CONE", "UOWNER", "<@UBOT> gamma release", "app_mention")
+	f.post("CONE", f.timestamp(4), "owner tool final")
+	waitFollowState(t, p, f.timestamp(4), "confirmed")
+	for i := int64(5); i <= 6; i++ {
+		agent.preferred.Store(i == 6)
+		f.send(socket, i, 4, fmt.Sprintf("EVRANK%d", i), "CONE", "UCOWORKER", "compare release", "message")
+		f.post("CONE", f.timestamp(4), "follow reply: compare release")
+		context := followWait(t, f.inference)
+		alpha, beta := strings.Index(context, "alpha release"), strings.Index(context, "beta release")
+		if alpha < 0 || beta < 0 || (alpha < beta) != (i == 5) {
+			t.Fatalf("private rank did not change public candidate order: %s", context)
+		}
+		if strings.Index(context, "gamma release") > min(alpha, beta) {
+			t.Fatal("related context displaced the current thread")
+		}
+	}
+	f.send(socket, 7, 2, "EVHOLDPOST", "CONE", "UCOWORKER", "hold post", "message")
+	followWait(t, f.postSeen)
+	revoke := f.write(socket, 8, 2, "EVSTOP", "CONE", "UOWNER", "/unfollow", "message")
+	f.send(socket, 9, 3, "EVOTHER", "CONE", "UCOWORKER", "other room", "message")
+	held := followWait(t, f.calls)
+	for held.method != "/chat.postMessage" {
+		held = followWait(t, f.calls)
+	}
+	if !strings.Contains(held.text, "hold post") {
+		t.Fatalf("unexpected queued post: %+v", held)
+	}
+	f.post("CONE", f.timestamp(3), "follow reply: other room")
+	f.send(socket, 10, 0, "EVDM", "DTEST", "UOWNER", "DM_PRIVATE_CANARY", "message")
+	f.post("DTEST", "", "owner DM final")
+	// Let the revoke's original admission budget expire before Slack returns.
+	time.Sleep(2600 * time.Millisecond)
+	close(f.postRelease)
+	f.ack(socket, revoke)
+	waitFollowState(t, p, f.timestamp(8), "revoked")
+	f.send(socket, 11, 0, "EVEXT", "CEXT", "UOWNER", "<@UBOT> external cannot fall back", "app_mention")
+	f.send(socket, 12, 0, "EVOWNER", "CONE", "UOWNER", "<@UBOT> slow explicit owner", "app_mention")
+	for !strings.Contains(followWait(t, agent.prompts), "slow explicit owner") {
+	}
+	f.send(socket, 13, 0, "EVDMOTHER", "DTEST", "UOWNER", "DM_PRIVATE_CANARY", "message")
+	f.post("DTEST", "", "owner DM final")
+	close(releaseOwner)
+	f.post("CONE", f.timestamp(12), "owner tool final")
+	waitFollowState(t, p, f.timestamp(12), "confirmed")
+	f.send(socket, 14, 0, "EVFAILOWNER", "CONE", "UOWNER", "<@UBOT> fail explicit owner", "app_mention")
+	waitFollowState(t, p, f.timestamp(14), "uncertain")
+}
+
+func TestThreadFollowFinalOnlyRejectsMedia(t *testing.T) {
+	p := &Platform{}
+	rc := replyContext{final: &followFinal{}}
+	if err := p.SendImage(context.Background(), rc, core.ImageAttachment{}); err == nil {
+		t.Fatal("image bypassed final delivery")
+	}
+	if err := p.SendFile(context.Background(), rc, core.FileAttachment{}); err == nil {
+		t.Fatal("file bypassed final delivery")
+	}
+}

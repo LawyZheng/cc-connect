@@ -6,8 +6,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-
-	"github.com/slack-go/slack"
 )
 
 func smokeSlackURL() *url.URL {
@@ -18,9 +16,9 @@ func smokeSlackURL() *url.URL {
 	return u
 }
 
-func apiEndpointOption() func(*slack.Client) { return slack.OptionAPIURL(smokeSlackURL().String()) }
-
 func strictFileEndpoint(u *url.URL) bool {
 	base := smokeSlackURL()
 	return u.Scheme == base.Scheme && u.Host == base.Host
 }
+
+func slackAPIEndpoint() string { return smokeSlackURL().String() }

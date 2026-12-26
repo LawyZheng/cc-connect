@@ -324,3 +324,77 @@ Make sure:
 - [Telegram Setup](./telegram.md)
 - [Discord Setup](./discord.md)
 - [Back to README](../README.md)
+
+## Follow Slack threads in strict mode
+
+Thread follow is off by default. Enable it only for a strict Slack app with the
+owner as the sole entry in `mention_senders`. Merge the
+[thread follow manifest overlay](slack-thread-follow-manifest-overlay.json)
+into that app's manifest to receive `message.channels` and `message.groups`.
+The base manifest remains suitable for legacy ingress.
+
+Add the options below to the Slack platform options alongside the strict app,
+team, DM, owner and mention policy. The database must be in a pre-existing
+private directory. Use a separate file per platform instance.
+
+```toml
+thread_follow = true
+thread_follow_database = "/absolute/private/path/slack-follow.db"
+thread_follow_model = "local-text-model"
+thread_follow_model_url = "http://127.0.0.1:12345/v1"
+```
+
+The responder calls a numeric loopback OpenAI-compatible chat-completion URL
+with text messages, an output budget, and no tools. It expects one completed
+assistant choice containing a JSON object with `action` and `text`. No API
+credential is forwarded to this endpoint.
+
+An installation with a pinned Hermes workspace can instead use an explicitly
+selected named provider. Omit `thread_follow_model_url` and set all the
+following options. Use the interpreter belonging to the selected workspace and
+profile, and pin the provider's exact completion base URL and model.
+
+```toml
+thread_follow_model = "exact-model-id"
+thread_follow_hermes_provider = "custom:approved-provider"
+thread_follow_hermes_python = "/absolute/path/to/python"
+thread_follow_hermes_workspace = "/absolute/path/to/pinned/hermes/workspace"
+thread_follow_hermes_profile = "/absolute/path/to/approved/profile"
+thread_follow_hermes_base_url = "http://127.0.0.1:12345/v1"
+```
+
+The helper verifies the resolved URL and model before making a request and
+requires the response to identify that model. It takes a minimal subprocess environment and disables environment proxies,
+redirects, retries and dotenv access. The two transports are mutually
+exclusive. Verify the intended profile, provider, and model before activating
+a real workspace.
+
+An owner mention in an eligible internal channel keeps its tool-capable agent
+route. The platform captures the verified terminal text, posts it once in the
+original root, and activates follow only after Slack returns a matching
+receipt. Strict owner input attachments retain their existing verification.
+Channel turns suppress agent progress and interactive permission prompts.
+Tools already authorized by the agent remain available. Use the owner DM for
+interactive approvals and media output.
+
+Within a followed root, same-workspace human replies enter a durable FIFO
+without a mention. Different roots run independently for text-only follow-up
+turns, and owner DMs use the existing engine. An explicit owner mention
+continues to use the owner agent, so that agent's own concurrency and Home
+session constraints still apply. OrcaBot serializes turns within one verified
+Home, including overlapping owner mentions and DMs to that Home. Use `@bot /unfollow` in the thread to revoke
+it. Revocation cancels queued work and suppresses an inference result that has
+not started delivery. A Slack request already in flight settles before the
+revocation is acknowledged.
+
+Coworker turns use a text reply, an informational checkmark, a thumbs-up for
+thanks, or no visible action. Seed turns use a temporary eyes reaction on the
+exact mention. A missing or mismatched post receipt holds the outcome without
+reposting it. Follow state and deduplication survive restart.
+
+Automatic retrieval reads confirmed exchanges from the same app, team, and
+channel, excluding revoked history and owner-agent output. It includes
+relevant related threads. With OrcaBot, a bounded read-only query to the
+verified owner Home can reorder these already-shareable candidates. The
+responder receives only the candidates. Other engines can use the verified
+owner DM session's local history for ranking.

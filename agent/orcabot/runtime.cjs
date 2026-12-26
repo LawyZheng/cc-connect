@@ -267,6 +267,38 @@ async function prove(call, receipt, deadline, structured = false, inlineImages =
     turn: t.itemId, final: final.itemId } };
 }
 
+async function rankHome(call, op) {
+  requireProof(Array.isArray(op.candidates) && op.candidates.length > 0 && op.candidates.length <= 32 &&
+    op.candidates.every(c => typeof c === "string" && Buffer.byteLength(c) <= 400));
+  const result = await call("agentSession.history", { sessionId: op.Chat, direction: "tail", limit: 24 });
+  const page = result?.page;
+  requireProof(result?.ok === true && page?.sessionId === op.Chat && page.direction === "tail" &&
+    present(page.epoch) && integer(page.fence) && Array.isArray(page.items) && page.items.length <= 24);
+  const normalize = text => text.normalize("NFKC").toLowerCase();
+  const words = text => {
+    const tokens = normalize(text).match(/[\p{L}\p{N}]+/gu) ?? [];
+    const cjk = normalize(text).match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? [];
+    for (const run of cjk) {
+      const letters = [...run];
+      for (let i = 1; i < letters.length; i++) tokens.push(letters[i - 1] + letters[i]);
+    }
+    return new Set(tokens.filter(t => [...t].length >= 2));
+  };
+  const vocabulary = new Set();
+  for (const item of page.items) {
+    const body = item?.body;
+    if (body?.kind !== "message" || !["user", "assistant"].includes(body.role) || !Array.isArray(body.blocks)) continue;
+    for (const block of body.blocks.slice(0, 12)) {
+      if (block?.type !== "text" || typeof block.text !== "string") continue;
+      for (const token of words(block.text.slice(0, 3000))) vocabulary.add(token);
+    }
+  }
+  const scored = op.candidates.map((candidate, index) => ({
+    index, score: [...words(candidate)].filter(token => vocabulary.has(token)).length
+  }));
+  return { status: "ranked", order: scored.sort((a, b) => b.score - a.score).map(c => c.index) };
+}
+
 async function run(op, client) {
   const deadline = performance.now() + 15000;
   const call = async (method, params, options) => {
@@ -280,6 +312,7 @@ async function run(op, client) {
   const matches = roster?.chats?.filter(c => c.id === op.Chat && c.home === true &&
     (c.homeOf === undefined || c.homeOf === "owner") && c.closed === false);
   requireProof(matches?.length === 1);
+  if (op.action === "rank_home") return rankHome(call, op);
   if (op.action === "probe" || op.action === "send") {
     const { capabilities } = await client.ensureOrchestrationContractCompatible(5000);
     const { ORCHESTRATION_REPLAY_ONLY_RETRY_RUNTIME_CAPABILITY } =

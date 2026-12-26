@@ -2276,6 +2276,9 @@ func (e *Engine) Start() error {
 	readyCount := 0
 	pendingCount := 0
 	for _, p := range e.platforms {
+		if ranker, ok := p.(ScopedHistoryRankingPlatform); ok {
+			ranker.SetScopedHistoryRanker(e.sessionManagerRanker())
+		}
 		_, isAsync := p.(AsyncRecoverablePlatform)
 		if async, ok := p.(AsyncRecoverablePlatform); ok {
 			async.SetLifecycleHandler(e)
@@ -2344,9 +2347,14 @@ func (e *Engine) Stop() error {
 	e.interactiveMu.Unlock()
 
 	for key, state := range states {
-		if state.agentSession != nil {
+		state.mu.Lock()
+		reply, agent := state.replyCtx, state.agentSession
+		state.mu.Unlock()
+		finishFinalText(reply)
+		e.notifyDroppedQueuedMessages(state, nil)
+		if agent != nil {
 			slog.Debug("engine.Stop: closing agent session", "session", key)
-			state.agentSession.Close()
+			agent.Close()
 		}
 	}
 
@@ -2781,6 +2789,15 @@ func (e *Engine) startMessageRecallMonitor(sessionKey string) context.CancelFunc
 }
 
 func (e *Engine) handleMessage(p Platform, msg *Message) {
+	transferred := false
+	defer func() {
+		if !transferred {
+			finishFinalText(msg.ReplyCtx)
+		}
+	}()
+	if finalTextCancelled(msg.ReplyCtx) {
+		return
+	}
 	if _, bound := e.agent.(BoundAgent); bound {
 		return
 	}
@@ -3018,6 +3035,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		// Session is busy — try to queue the message for the running turn
 		// so the agent processes it immediately after the current turn ends.
 		if e.queueMessageForBusySession(p, msg, interactiveKey) {
+			transferred = true
 			// Race guard: the drain loop in processInteractiveMessageWith may
 			// have just finished (session unlocked) between our TryLock failure
 			// and the queue append. Re-try TryLock — if it succeeds, no one is
@@ -3061,6 +3079,7 @@ sessionLocked:
 		"session", session.ID,
 	)
 
+	transferred = true
 	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey)
 }
 
@@ -3151,11 +3170,13 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 	// EventResult that never arrives. Instead, the event loop sends the
 	// message after the current turn's EventResult is received.
 	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
+		finishFinalText(msg.ReplyCtx)
 		snap := userMessageWatermarkSnapshotLocked(state)
 		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
 		return true
 	}
 	if len(state.pendingMessages) >= e.maxQueuedMessages {
+		finishFinalText(msg.ReplyCtx)
 		depth := len(state.pendingMessages)
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
 		return true // handled: queue-full reply sent
@@ -3682,7 +3703,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}
 	}()
 
-	if e.ctx.Err() != nil {
+	defer finishFinalText(msg.ReplyCtx)
+	if e.ctx.Err() != nil || finalTextCancelled(msg.ReplyCtx) {
 		return
 	}
 
@@ -3724,7 +3746,14 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
 	defer stopRecallMonitor()
 
+	if finalTextCancelled(msg.ReplyCtx) {
+		e.cleanupInteractiveState(interactiveKey, state)
+		return
+	}
 	if state.agentSession == nil {
+		if _, ok := msg.ReplyCtx.(FinalTextLifecycle); ok && finalTextDone(msg.ReplyCtx) != nil {
+			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session failed to start"))
+		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
 		return
 	}
@@ -4730,6 +4759,7 @@ var agentErrorHandlers = []agentErrorHandler{
 }
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any) {
+	defer func() { finishFinalText(replyCtx) }()
 	if msgID != "" {
 		state.mu.Lock()
 		state.currentMessageID = msgID
@@ -4835,6 +4865,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		var ok bool
 
 		select {
+		case <-finalTextDone(replyCtx):
+			sp.discard()
+			e.cleanupInteractiveState(sessionKey, state)
+			return
 		case <-stopCh:
 			sp.discard()
 			return
@@ -5403,6 +5437,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				continue
 			}
 
+			if sink, ok := replyCtx.(FinalTextSink); ok && sink.FinalTextOnly() {
+				if err := state.agentSession.RespondPermission(event.RequestID, PermissionResult{Behavior: "deny"}); err != nil {
+					slog.Warn("final-only turn: could not deny interactive permission request", "error", err)
+				}
+				continue
+			}
+
 			// Flush accumulated text segment before permission prompt
 			previewActive := sp.canPreview()
 			if len(textParts) > segmentStart {
@@ -5654,6 +5695,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Unlock()
 
 			replyStart := time.Now()
+			if sink, ok := replyCtx.(FinalTextSink); ok && sink.FinalTextOnly() {
+				verifiedText := strings.TrimSpace(event.Content)
+				if stripped, ok := stripTrailingSilent(verifiedText); ok {
+					verifiedText = strings.TrimSpace(stripped)
+				}
+				sink.ConsumeFinalText(verifiedText, verifiedText == "" || isSilentReply(verifiedText) || event.Error != nil)
+				isSilent = true
+				attachmentOnly = false
+				event.Images = nil
+				event.Files = nil
+			}
 
 			if len(event.Images) != 0 {
 				sender, supported := p.(ImageSender)
@@ -5889,7 +5941,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// for the next turn instead of returning.
 			state.mu.Lock()
 			droppedStale := 0
-			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+			for len(state.pendingMessages) > 0 && (finalTextCancelled(state.pendingMessages[0].replyCtx) ||
+				e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs)) {
+				finishFinalText(state.pendingMessages[0].replyCtx)
 				state.pendingMessages = state.pendingMessages[1:]
 				droppedStale++
 			}
@@ -5967,6 +6021,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// further down — and platforms derive the parent message_id from
 				// it for the reply quote. Without this reassignment, msg2's
 				// reply would quote msg1's bubble.
+				finishFinalText(replyCtx)
 				replyCtx = queued.replyCtx
 				// Rich-mode per-turn state must reset too — otherwise EventText for
 				// the queued message would StreamRichCardText against the previous
@@ -6210,7 +6265,10 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 	state.pendingMessages = nil
 	state.mu.Unlock()
 	for _, q := range remaining {
-		e.send(q.platform, q.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), reason))
+		finishFinalText(q.replyCtx)
+		if reason != nil {
+			e.send(q.platform, q.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), reason))
+		}
 	}
 }
 
@@ -6227,7 +6285,9 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return true
 		}
 		droppedStale := 0
-		for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+		for len(state.pendingMessages) > 0 && (finalTextCancelled(state.pendingMessages[0].replyCtx) ||
+			e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs)) {
+			finishFinalText(state.pendingMessages[0].replyCtx)
 			state.pendingMessages = state.pendingMessages[1:]
 			droppedStale++
 		}
@@ -6258,6 +6318,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
 		state.mu.Unlock()
 		if as == nil || !as.Alive() {
+			finishFinalText(queued.replyCtx)
 			e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent session ended"))
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
 			return false
@@ -10129,8 +10190,9 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 	state.mu.Lock()
 	pending := state.pending
 	state.pending = nil
-	agentSession := state.agentSession
+	agentSession, reply := state.agentSession, state.replyCtx
 	state.mu.Unlock()
+	finishFinalText(reply)
 
 	// If the agent session supports graceful turn cancellation (e.g. ACP),
 	// send a cancel notification and keep the session alive for the next
@@ -10148,9 +10210,7 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		if notifyQueued {
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("session cancelled"))
 		} else {
-			state.mu.Lock()
-			state.pendingMessages = nil
-			state.mu.Unlock()
+			e.notifyDroppedQueuedMessages(state, nil)
 		}
 
 		// Mark eventsNeedResync so the next turn drains stale events from
@@ -10197,9 +10257,7 @@ normalCleanup:
 	if notifyQueued {
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
 	} else {
-		state.mu.Lock()
-		state.pendingMessages = nil
-		state.mu.Unlock()
+		e.notifyDroppedQueuedMessages(state, nil)
 	}
 	e.closeAgentSessionAsync(sessionKey, agentSession)
 
