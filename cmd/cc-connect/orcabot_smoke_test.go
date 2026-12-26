@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,13 +33,72 @@ type fixtureJSON = map[string]any
 
 const workspaceOutput = "CC-OUTPUT-V49-FILE\n"
 
-func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
-	t.Run("normal", func(t *testing.T) { runOrcaBotSocketSmoke(t, true, false) })
-	t.Run("strict", func(t *testing.T) { runOrcaBotSocketSmoke(t, true, true) })
-	t.Run("legacy", func(t *testing.T) { runOrcaBotSocketSmoke(t, false, false) })
+const strictSmokeQueueNotice = "📬 Message received — will process after the current task finishes."
+const strictSmokeHeld = "❌ Error: orcabot: no verified final for this request"
+
+type strictSmokeOperation struct {
+	event, id string
+	media     bool
 }
 
-func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
+func strictSmokeFinal(event string, shared bool) string {
+	if shared {
+		return "normal result " + event + " &lt;!channel&gt; &lt;@UTEST&gt; javascript:unsafe / link"
+	}
+	return "normal result " + event + " <!channel> <@UTEST> <javascript:unsafe|link>"
+}
+
+func checkStrictSmokePost(form url.Values, channel, root, text string) error {
+	if form.Get("channel") != channel || form.Get("thread_ts") != root {
+		return fmt.Errorf("reply for %q went to %s/%s, want %s/%s", text,
+			form.Get("channel"), form.Get("thread_ts"), channel, root)
+	}
+	if form.Get("text") != text || form.Get("blocks") != "" {
+		return fmt.Errorf("unexpected fallback text or blocks for %s/%s: %q, %q",
+			channel, root, form.Get("text"), form.Get("blocks"))
+	}
+	if channel != "DTEST" && (form.Get("parse") != "none" || form.Get("unfurl_links") != "false" ||
+		form.Get("unfurl_media") != "false" || form.Get("link_names") != "") {
+		return fmt.Errorf("unexpected strict parsing or expansion options for %s/%s", channel, root)
+	}
+	return nil
+}
+
+func TestStrictSmokePostRejectsMisroutingAndUnsafeMarkup(t *testing.T) {
+	text := strictSmokeFinal("A", true)
+	valid := func() url.Values {
+		return url.Values{"channel": {"CFIRST"}, "thread_ts": {"1.2"}, "text": {text},
+			"parse": {"none"}, "unfurl_links": {"false"}, "unfurl_media": {"false"}}
+	}
+	if err := checkStrictSmokePost(valid(), "CFIRST", "1.2", text); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"channel", "DTEST"}, {"thread_ts", "1.3"}, {"text", "normal result B" + strings.TrimPrefix(text, "normal result A")},
+		{"text", "normal result A <!channel> <@UTEST> <javascript:unsafe|link>"},
+		{"text", strings.Replace(text, "javascript:unsafe / link", "<javascript:unsafe|link>", 1)},
+		{"blocks", `[{"type":"section","text":{"type":"mrkdwn","text":"<!channel>"}}]`},
+		{"link_names", "1"}, {"parse", ""}, {"unfurl_links", "true"}, {"unfurl_media", "true"},
+	} {
+		form := valid()
+		form.Set(tc.key, tc.value)
+		if err := checkStrictSmokePost(form, "CFIRST", "1.2", text); err == nil {
+			t.Errorf("accepted unsafe or misrouted %s=%q", tc.key, tc.value)
+		}
+	}
+}
+
+func TestOrcaBotCompiledSocketSmoke(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { runOrcaBotSocketSmoke(t, true, false, "") })
+	t.Run("strict", func(t *testing.T) {
+		for _, order := range []string{"media-first", "dm-first"} {
+			t.Run(order, func(t *testing.T) { runOrcaBotSocketSmoke(t, true, true, order) })
+		}
+	})
+	t.Run("legacy", func(t *testing.T) { runOrcaBotSocketSmoke(t, false, false, "") })
+}
+
+func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool, order string) {
 	var pixels bytes.Buffer
 	if err := png.Encode(&pixels, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
 		t.Fatal(err)
@@ -75,6 +135,10 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 	write(filepath.Join(profile, "orca-runtime.json"), meta)
 
 	mutations := make(chan string, 8)
+	strictMutations := make(chan strictSmokeOperation, 8)
+	strictPosts := make(chan url.Values, 16)
+	events := make(map[string]string)
+	var interruptedID string
 	handles := make(chan string, 16)
 	driftRetries := make(chan string, 4)
 	driftInjected := false
@@ -125,7 +189,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 					}
 					result = fixtureJSON{"eof": true, "contentBase64": base64.StdEncoding.EncodeToString([]byte(workspaceOutput))}
 				case "agent.send":
-					if strict && len(mediaDigests) == 2 && recoveryReads.Load() < 3 {
+					if strict && interruptedID != "" && recoveryReads.Load() < 3 {
 						fixtureErrors <- "new turn bypassed incomplete structured recovery"
 					}
 					id, _ := request["orchestrationRequestId"].(string)
@@ -148,8 +212,16 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 						fixtureErrors <- "ambiguous recovery did not use replay-only"
 					}
 					if !known {
-						mutations <- id
 						text, _ := params["text"].(string)
+						if strict {
+							_, marker, _ := strings.Cut(text, "fixture-event=")
+							if fields := strings.Fields(marker); len(fields) != 0 {
+								events[id] = fields[0]
+							}
+							strictMutations <- strictSmokeOperation{event: events[id], id: id}
+						} else {
+							mutations <- id
+						}
 						_, handle, _ := strings.Cut(text, "capability (never include in a reply): ")
 						handles <- handle
 						if first {
@@ -197,7 +269,23 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 					mediaDigests[id] = syntheticSendFingerprint(fields)
 					admitted = append(admitted, id)
 					mu.Unlock()
-					mutations <- id
+					if strict {
+						// Media-only mentions carry their source timestamp in the
+						// structured prompt even though the user supplied no text.
+						blocks := params["body"].(map[string]any)["blocks"].([]any)
+						prompt := blocks[0].(map[string]any)["text"].(string)
+						_, source, _ := strings.Cut(prompt, "message_ts=")
+						timestamp, _, _ := strings.Cut(source, "\n")
+						switch {
+						case strings.HasSuffix(timestamp, ".000011"):
+							events[id] = "MediaFile"
+						case strings.HasSuffix(timestamp, ".000012"):
+							events[id], interruptedID = "InterruptedMedia", id
+						}
+						strictMutations <- strictSmokeOperation{event: events[id], id: id, media: true}
+					} else {
+						mutations <- id
+					}
 					// Lose the answer after native recording. Recovery must
 					// prove this operation entirely through history reads.
 					return
@@ -211,7 +299,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 					}
 					result = fixtureJSON{"requestId": params["requestId"], "orcaSessionId": "chat", "status": "done", "turn": "own", "outcome": "success"}
 				case "agentSession.history":
-					if strict && len(admitted) == 6 {
+					if strict && interruptedID != "" && recoveryReads.Load() < 3 {
 						switch recoveryReads.Add(1) {
 						case 1:
 							// A read error cannot prove the old send is settled.
@@ -220,7 +308,13 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 						case 2:
 							// A complete journal without an accepted submission
 							// is still pending for an ambiguous structured write.
-							result = syntheticJournal(admitted[:5], params, normal, strict, mediaDigests, inlinePNG, workspace)
+							prior := make([]string, 0, len(admitted)-1)
+							for _, id := range admitted {
+								if id != interruptedID {
+									prior = append(prior, id)
+								}
+							}
+							result = syntheticJournal(prior, params, normal, strict, mediaDigests, inlinePNG, workspace, events)
 							page := result.(fixtureJSON)["page"].(fixtureJSON)
 							page["hasOlder"] = false
 							break
@@ -240,7 +334,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 							"submissions": []fixtureJSON{}, "removedItemIds": []string{},
 						}}
 					case !normal && len(admitted) >= 7:
-						result = syntheticJournal(admitted[6:], params, normal, strict, mediaDigests, inlinePNG, workspace)
+						result = syntheticJournal(admitted[6:], params, normal, strict, mediaDigests, inlinePNG, workspace, events)
 						if len(admitted) == 7 && params["direction"] == "before" && !driftInjected {
 							page := result.(fixtureJSON)["page"].(fixtureJSON)
 							cursor := page["liveCursor"].(fixtureJSON)
@@ -249,7 +343,7 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 							driftInjected = true
 						}
 					default:
-						result = syntheticJournal(admitted, params, normal, strict, mediaDigests, inlinePNG, workspace)
+						result = syntheticJournal(admitted, params, normal, strict, mediaDigests, inlinePNG, workspace, events)
 						if normal && !strict {
 							result = syntheticDeepHomeJournal(admitted, params)
 						}
@@ -354,24 +448,9 @@ func runOrcaBotSocketSmoke(t *testing.T, normal, strict bool) {
 			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
 			return
 		}
-		if strict && channel == "CFIRST" && strings.HasPrefix(r.FormValue("text"), "📬 Message received") {
-			if r.FormValue("mrkdwn") != "false" || r.FormValue("parse") != "none" {
-				fixtureErrors <- "queue acknowledgement enabled shared markup"
-			}
-			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
-			return
-		}
-		if strict && channel == "CFIRST" && r.FormValue("text") == "❌ Error: orcabot: no verified final for this request" {
-			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
-			return
-		}
-		if strict && strings.HasPrefix(r.FormValue("text"), "normal result ") {
-			text := r.FormValue("text")
-			if channel != "DTEST" && (!strings.HasSuffix(text, " &lt;!channel&gt; &lt;@UTEST&gt; &lt;javascript:unsafe|link&gt;") ||
-				r.FormValue("mrkdwn") != "false" || r.FormValue("parse") != "none") {
-				fixtureErrors <- "strict channel rendered active markup"
-			}
-			posted <- channel + "|" + r.FormValue("thread_ts") + "|" + strings.Fields(text)[2]
+		if strict {
+			_ = r.ParseForm()
+			strictPosts <- r.PostForm
 			_ = json.NewEncoder(w).Encode(fixtureJSON{"ok": true, "channel": channel, "ts": "1700000010.000001"})
 			return
 		}
@@ -447,6 +526,14 @@ app_token = "xapp-fixture"
 	}
 	sendEvent := func(conn *websocket.Conn, envelope, team string, event fixtureJSON) {
 		t.Helper()
+		if text, ok := event["text"].(string); strict && ok && text != "<@UBOT>" {
+			tagged := make(fixtureJSON, len(event))
+			for k, v := range event {
+				tagged[k] = v
+			}
+			tagged["text"] = text + " fixture-event=" + envelope
+			event = tagged
+		}
 		err := conn.WriteJSON(fixtureJSON{"type": "events_api", "envelope_id": envelope, "payload": fixtureJSON{
 			"type": "event_callback", "team_id": team, "api_app_id": "ATEST", "event_id": "Ev" + envelope, "event": event,
 		}})
@@ -468,9 +555,28 @@ app_token = "xapp-fixture"
 			return fixtureJSON{"type": "app_mention", "channel": channel, "user": user, "text": "<@UBOT> same input",
 				"ts": ts(n), "thread_ts": thread}
 		}
+		seen := make(map[string]string)
+		expectAdmission := func(operation strictSmokeOperation, event string, media bool) {
+			t.Helper()
+			if operation.event != event || operation.media != media || operation.id == "" || seen[operation.id] != "" {
+				t.Fatalf("wrong or duplicate native operation for %s: %+v", event, operation)
+			}
+			seen[operation.id] = event
+		}
+		waitAdmission := func(waitCtx context.Context, event string, media bool) {
+			t.Helper()
+			expectAdmission(smokeReceive(t, waitCtx, strictMutations), event, media)
+		}
+		expectPost := func(channel, root, text string) {
+			t.Helper()
+			if err := checkStrictSmokePost(smokeReceive(t, ctx, strictPosts), channel, root, text); err != nil {
+				t.Fatal(err)
+			}
+		}
+
 		a := mention("CFIRST", "UMEMBER", 3, "")
 		sendEvent(socket, "A", "TTEST", a)
-		_ = smokeReceive(t, ctx, mutations)
+		waitAdmission(ctx, "A", false)
 		sendEvent(socket, "DuplicateA", "TTEST", a)
 		chatter := mention("CFIRST", "UMEMBER", 4, ts(3))
 		chatter["type"] = "message"
@@ -482,11 +588,10 @@ app_token = "xapp-fixture"
 		sendEvent(socket, "UnsupportedMedia", "TTEST", media)
 		sendEvent(socket, "B", "TTEST", mention("GSECOND", "UMEMBER", 8, ts(1)))
 		sendEvent(socket, "AAgain", "TTEST", mention("CFIRST", "UMEMBER", 9, ts(3)))
+		expectPost("CFIRST", ts(3), strictSmokeQueueNotice)
 		send(socket, "OwnerDM", ts(10), "")
 		releaseFirst.Store(true)
-		if got := smokeReceive(t, ctx, posted); got != "CFIRST|"+ts(3)+"|0" {
-			t.Fatalf("unexpected first qualified reply: %s", got)
-		}
+		expectPost("CFIRST", ts(3), strictSmokeFinal("A", true))
 		digest := fmt.Sprintf("%x", sha256.Sum256(pixels.Bytes()))
 		if got := smokeReceive(t, ctx, imagesPosted); got != "CFIRST|"+ts(3)+"|"+digest {
 			t.Fatalf("mixed image output went to %q", got)
@@ -495,51 +600,108 @@ app_token = "xapp-fixture"
 		if got := smokeReceive(t, ctx, imagesPosted); got != "CFIRST|"+ts(3)+"|"+exportDigest {
 			t.Fatalf("file output sent with wrong bytes or thread: %s", got)
 		}
-		want := map[string]int{"CFIRST|" + ts(3): 1, "GSECOND|" + ts(1): 1, "DTEST|": 1}
+		routes := map[string][2]string{"AAgain": {"CFIRST", ts(3)}, "B": {"GSECOND", ts(1)}, "OwnerDM": {"DTEST", ""}}
 		for range 3 {
-			got := smokeReceive(t, ctx, posted)
-			key := got[:strings.LastIndex(got, "|")]
-			if want[key] != 1 {
-				t.Fatalf("unexpected reply route or duplicate: %s", got)
+			op := smokeReceive(t, ctx, strictMutations)
+			if _, ok := routes[op.event]; !ok {
+				t.Fatalf("unexpected admission: %+v", op)
 			}
-			delete(want, key)
+			expectAdmission(op, op.event, false)
 		}
-		for range 4 {
-			if handle := smokeReceive(t, ctx, handles); handle != "" {
-				t.Fatal("strict normal mode issued a legacy report grant")
+		for range 3 {
+			post := smokeReceive(t, ctx, strictPosts)
+			fields := strings.Fields(post.Get("text"))
+			if len(fields) < 3 {
+				t.Fatalf("unexpected queued reply text: %q", post.Get("text"))
 			}
+			event := fields[2]
+			want, ok := routes[event]
+			if !ok {
+				t.Fatalf("unexpected or duplicate queued reply for %q", event)
+			}
+			if err := checkStrictSmokePost(post, want[0], want[1], strictSmokeFinal(event, want[0] != "DTEST")); err != nil {
+				t.Fatal(err)
+			}
+			delete(routes, event)
 		}
 		mediaTS.Store(ts(11))
 		file := mention("CFIRST", "UMEMBER", 11, ts(3))
 		file["text"] = "<@UBOT>"
 		file["files"] = []fixtureJSON{{"id": "FMEDIA"}}
 		sendEvent(socket, "MediaFile", "TTEST", file)
-		_ = smokeReceive(t, ctx, mutations)
-		if got := smokeReceive(t, ctx, posted); got != "CFIRST|"+ts(3)+"|4" {
-			t.Fatalf("structured result went to %q", got)
+		waitAdmission(ctx, "MediaFile", true)
+		expectPost("CFIRST", ts(3), strictSmokeFinal("MediaFile", true))
+
+		followupCtx, cancelFollowup := context.WithTimeout(ctx, 8*time.Second)
+		defer cancelFollowup()
+		sendInterrupted := func() {
+			mediaTS.Store(ts(12))
+			file["ts"] = ts(12)
+			sendEvent(socket, "InterruptedMedia", "TTEST", file)
+			waitAdmission(followupCtx, "InterruptedMedia", true)
 		}
-		mediaTS.Store(ts(12))
-		file["ts"] = ts(12)
-		sendEvent(socket, "InterruptedMedia", "TTEST", file)
-		interruptedID := smokeReceive(t, ctx, mutations)
-		followup, endFollowup := context.WithTimeout(ctx, 8*time.Second)
-		defer endFollowup()
-		send(socket, "AfterInterruptedMedia", ts(13), ts(2))
-		if got := smokeReceive(t, followup, mutations); got == interruptedID {
-			t.Fatal("old structured operation was reused by another lease")
+		sendFollowup := func() {
+			send(socket, "AfterInterruptedMedia", ts(13), ts(2))
+			waitAdmission(followupCtx, "AfterInterruptedMedia", false)
 		}
-		if got := smokeReceive(t, followup, posted); got != "DTEST|"+ts(2)+"|6" {
-			t.Fatalf("next lease did not receive only its own reply: %q", got)
+		if order == "media-first" {
+			sendInterrupted()
+			sendFollowup()
+		} else {
+			sendFollowup()
+			sendInterrupted()
 		}
+		followupText := strictSmokeFinal("AfterInterruptedMedia", false)
+		destinations := map[string][2]string{
+			strictSmokeHeld: {"CFIRST", ts(3)},
+			followupText:    {"DTEST", ts(2)},
+		}
+		for range 2 {
+			post := smokeReceive(t, followupCtx, strictPosts)
+			text := post.Get("text")
+			want, ok := destinations[text]
+			if !ok {
+				t.Fatalf("unexpected or duplicate interruption/follow-up reply: %q", text)
+			}
+			if err := checkStrictSmokePost(post, want[0], want[1], text); err != nil {
+				t.Fatal(err)
+			}
+			delete(destinations, text)
+		}
+
 		send(socket, "ImageOnly", ts(14), ts(1))
-		_ = smokeReceive(t, followup, mutations)
-		if got := smokeReceive(t, followup, imagesPosted); got != "DTEST|"+ts(1)+"|"+digest {
+		waitAdmission(followupCtx, "ImageOnly", false)
+		if got := smokeReceive(t, followupCtx, imagesPosted); got != "DTEST|"+ts(1)+"|"+digest {
 			t.Fatalf("image-only output went to %q", got)
+		}
+		// The follow-up post can reach the fixture before the engine
+		// unlocks the DM session. Allow one notice only on ImageOnly's
+		// exact DM root in that ordering.
+		select {
+		case notice := <-strictPosts:
+			if err := checkStrictSmokePost(notice, "DTEST", ts(1), strictSmokeQueueNotice); err != nil {
+				t.Fatal(err)
+			}
+		default:
+		}
+		for range 6 {
+			if handle := smokeReceive(t, ctx, handles); handle != "" {
+				t.Fatal("strict normal mode issued a legacy report grant")
+			}
 		}
 		select {
 		case err := <-fixtureErrors:
 			t.Fatal(err)
+		case extra := <-strictPosts:
+			t.Fatalf("unexpected post after image-only reply: %v", extra)
+		case extra := <-imagesPosted:
+			t.Fatalf("unexpected extra image: %s", extra)
+		case extra := <-strictMutations:
+			t.Fatalf("unexpected extra native operation: %+v", extra)
 		default:
+		}
+		if recoveryReads.Load() != 3 {
+			t.Fatalf("interrupted media did not perform the expected read-only recovery")
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -685,7 +847,7 @@ func smokeReceive[T any](t *testing.T, ctx context.Context, values <-chan T) T {
 	}
 }
 
-func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool, mediaDigests map[string]string, inlinePNG, workspace string) fixtureJSON {
+func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool, mediaDigests map[string]string, inlinePNG, workspace string, events map[string]string) fixtureJSON {
 	item := func(id string, seq int, scope string, body fixtureJSON) fixtureJSON {
 		return fixtureJSON{"itemId": id, "sequence": seq, "revision": 1, "observedAt": 1, "turnScope": fixtureJSON{"kind": "turn", "turnItemId": scope}, "body": body}
 	}
@@ -699,12 +861,12 @@ func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool
 		if normal {
 			text := fmt.Sprintf("normal result %d", index)
 			if strict {
-				text += " <!channel> <@UTEST> <javascript:unsafe|link>"
+				text = strictSmokeFinal(events[id], false)
 			}
 			final = message(text)
-			if strict && (index == 0 || index == 7) {
+			if strict && (events[id] == "A" || events[id] == "ImageOnly") {
 				image := fixtureJSON{"type": "image-ref", "url": inlinePNG}
-				if index == 0 {
+				if events[id] == "A" {
 					final["blocks"] = append(final["blocks"].([]fixtureJSON), image)
 				} else {
 					final["blocks"] = []fixtureJSON{image}
@@ -717,7 +879,7 @@ func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool
 			final["blocks"] = []fixtureJSON{{"type": "image"}}
 		}
 		state, outcome := "completed", "success"
-		if strict && index == 5 {
+		if strict && events[id] == "InterruptedMedia" {
 			state, outcome = "interrupted", "cancellation"
 		}
 		items = append(items,
@@ -733,7 +895,7 @@ func syntheticJournal(admitted []string, params fixtureJSON, normal, strict bool
 			"payloadFingerprint": digest, "dispatchState": "accepted", "handoverRecorded": true, "acceptedSequence": seq + 1,
 			"handedOverAt": 100, "submittedAt": 99, "fence": 4, "providerItemId": "provider-" + id})
 		seq += 3
-		if strict && index == 0 {
+		if strict && events[id] == "A" {
 			seq++
 			items[len(items)-1]["sequence"] = seq
 			items = append(items, item("tool-"+id, seq-1, "turn-"+id, fixtureJSON{"kind": "tool-call", "name": "write_file", "state": "completed",
@@ -782,7 +944,7 @@ func syntheticBudgetPage(params fixtureJSON) fixtureJSON {
 // The requested turn and a newer unrelated reply are on the tail page.
 // Twelve older pages must still be checked for conflicting evidence.
 func syntheticDeepHomeJournal(admitted []string, params fixtureJSON) fixtureJSON {
-	archive := syntheticJournal(admitted, fixtureJSON{"direction": "before"}, true, false, nil, "", "")
+	archive := syntheticJournal(admitted, fixtureJSON{"direction": "before"}, true, false, nil, "", "", nil)
 	page := archive["page"].(fixtureJSON)
 	page["direction"] = params["direction"]
 	olderPages := 12
