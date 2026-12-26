@@ -34,8 +34,12 @@ func sharedWithMessage(f *slackapi.File, origin core.BoundOrigin) bool {
 }
 
 func (p *Platform) loadStrictFiles(msg *core.Message, ids []string) error {
+	return p.loadStrictFilesContext(context.Background(), msg, ids)
+}
+
+func (p *Platform) loadStrictFilesContext(parent context.Context, msg *core.Message, ids []string) error {
 	rc := msg.ReplyCtx.(replyContext)
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	total := 0
 	var images []core.ImageAttachment

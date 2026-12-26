@@ -65,8 +65,8 @@ type cujAgent struct {
 	// Used by tests that need to drive a multi-event turn (text chunks +
 	// permission request + result) from a single Send call. See
 	// setNextSessionEvents on cujAgent.
-	nextSessionEvents    []Event
-	nextSessionDelayMs   int
+	nextSessionEvents  []Event
+	nextSessionDelayMs int
 }
 
 func (a *cujAgent) Name() string { return "cuj" }
@@ -1131,8 +1131,8 @@ func TestCUJ_A3_ImageReachesAgent(t *testing.T) {
 	msg := &Message{
 		SessionKey: "test:img", Platform: "test", MessageID: "img1",
 		UserID: "img", UserName: "img",
-		Content: "what is in this image",
-		Images:  []ImageAttachment{{MimeType: "image/png", Data: []byte("\x89PNG fake"), FileName: "chart.png"}},
+		Content:  "what is in this image",
+		Images:   []ImageAttachment{{MimeType: "image/png", Data: []byte("\x89PNG fake"), FileName: "chart.png"}},
 		ReplyCtx: "ctx",
 	}
 	e.ReceiveMessage(plat, msg)
@@ -1195,8 +1195,8 @@ func TestCUJ_A5_FileReachesAgent(t *testing.T) {
 	msg := &Message{
 		SessionKey: "test:file", Platform: "test", MessageID: "f1",
 		UserID: "file", UserName: "file",
-		Content: "read this file",
-		Files:   []FileAttachment{{MimeType: "text/plain", Data: []byte("hello world"), FileName: "note.txt"}},
+		Content:  "read this file",
+		Files:    []FileAttachment{{MimeType: "text/plain", Data: []byte("hello world"), FileName: "note.txt"}},
 		ReplyCtx: "ctx",
 	}
 	e.ReceiveMessage(plat, msg)
@@ -2327,7 +2327,6 @@ func TestCUJ_STREAM1_StreamingResumesAfterPermissionPrompt(t *testing.T) {
 	}
 }
 
-
 type cujBoundAgent struct{ cujAgent }
 
 func (*cujBoundAgent) BindPlatform(context.Context, BoundPlatform) (BoundIngress, error) {
@@ -2413,5 +2412,52 @@ func TestCUJ_D21_FinalAttachmentsKeepOriginalReplyContext(t *testing.T) {
 	}
 	if slices.Contains(p.getSent(), "(empty response)") {
 		t.Fatal("attachment-only reply also sent an empty response")
+	}
+}
+
+type cujFinalSink struct{ replies chan string }
+
+func (s cujFinalSink) FinalTextOnly() bool { return true }
+func (s cujFinalSink) ConsumeFinalText(text string, silent bool) {
+	if silent {
+		text = ""
+	}
+	s.replies <- text
+}
+
+func TestCUJ_S2_FinalSinkKeepsRegularSessionDelivery(t *testing.T) {
+	env := newCUJEnv(t)
+	t.Cleanup(func() { _ = env.engine.Stop() })
+	sink := cujFinalSink{make(chan string, 3)}
+	send := func(actor, prompt, draft, final string) {
+		t.Helper()
+		env.agent.setNextSessionEvents([]Event{
+			{Type: EventText, Content: draft},
+			{Type: EventResult, Content: final, Done: true},
+		}, 0)
+		env.engine.ReceiveMessage(env.plat, &Message{
+			SessionKey: "test:" + actor, MessageID: actor, Platform: "test",
+			UserID: actor, Content: prompt, ReplyCtx: sink,
+		})
+	}
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case got := <-sink.replies:
+			if got != want {
+				t.Fatalf("delivery = %q, want %q", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing final settlement")
+		}
+	}
+	send("thread-a", "start channel turn", "draft", "verified terminal text")
+	expect("verified terminal text")
+	env.userSends("direct", "continue in direct chat")
+	env.waitFor("regular direct reply", 3*time.Second, func() bool { return len(env.plat.getSent()) == 1 })
+	send("thread-b", "read without reply", "", "NO_REPLY")
+	expect("")
+	if env.sentContains("verified terminal text") || env.sentContains("NO_REPLY") {
+		t.Fatalf("ordinary platform delivery included an intercepted result: %v", env.plat.getSent())
 	}
 }

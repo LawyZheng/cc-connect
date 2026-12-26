@@ -272,19 +272,51 @@ func mentionInput(data slackevents.EventsAPIEvent, allowFiles bool) (core.BoundO
 }
 
 func (p *Platform) handleStrictEvent(evt socketmode.Event) {
-	if evt.Request != nil {
-		p.socket.Ack(*evt.Request)
-	}
-	if evt.Type != socketmode.EventTypeEventsAPI || evt.Request == nil {
+	if evt.Request == nil || evt.Request.EnvelopeID == "" {
 		return
 	}
-	data, ok := evt.Data.(slackevents.EventsAPIEvent)
+	ack := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := p.socket.AckCtx(ctx, evt.Request.EnvelopeID, nil); err != nil {
+			slog.Warn("slack: strict socket acknowledgement failed")
+		}
+	}
+	if data, ok := evt.Data.(slackevents.EventsAPIEvent); ok && evt.Type == socketmode.EventTypeEventsAPI {
+		p.dispatchStrictEvent(data, evt.Request.Payload, ack)
+		return
+	}
+	ack()
+
+}
+
+func (p *Platform) dispatchStrictEvent(data slackevents.EventsAPIEvent, payload json.RawMessage, ack func()) {
+	legacy := func() {
+		ack()
+		if message, ok := p.admitStrictEvent(data, payload); ok {
+			p.handler(p, message)
+		}
+	}
+	if p.follow == nil {
+		legacy()
+		return
+	}
+	if dm, ok := data.InnerEvent.Data.(*slackevents.MessageEvent); ok && dm.ChannelType == "im" && dm.Channel == p.mentions.dm {
+		p.follow.enqueue(followRoot{channel: dm.Channel}, legacy)
+		return
+	}
+	input, ok := p.follow.followInput(data, payload)
 	if !ok {
+		ack()
 		return
 	}
-	if message, ok := p.admitStrictEvent(data, evt.Request.Payload); ok {
-		p.handler(p, message)
-	}
+	p.follow.enqueue(followRoot{input.origin.Channel, input.origin.Thread}, func() {
+		if err := p.follow.admit(input); err != nil {
+			slog.Warn("slack: follow admission unavailable")
+			return
+		}
+		ack()
+	})
 }
 
 // admitStrictEvent runs the strict policy over one Events API callback and

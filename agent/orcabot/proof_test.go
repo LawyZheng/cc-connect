@@ -341,3 +341,31 @@ func TestRuntimeProofRejectsAmbiguousEvidence(t *testing.T) {
 		t.Fatalf("bundled executable proof fixtures: %v\n%s", err, output)
 	}
 }
+
+func TestRuntimeProofRanksShareableCandidatesWithReadOnlyHome(t *testing.T) {
+	const script = runtimeProofFixture + `
+(async () => {
+  page.items[0].body.blocks[0].text = "Home-only Q7, 北区, PRIVATE_HOME_CANARY";
+  const calls = [];
+  const op = {action:"rank_home", Chat:"chat", candidates:["general schedule", "北区 rollout", "Q7 milestone"]};
+  const result = await run(op, {call:async (method, params) => {
+    calls.push(method);
+    if (method === "agentSession.history") {
+      a.deepEqual(params, {sessionId:"chat", direction:"tail", limit:24});
+      return {ok:true, result:{ok:true,page}};
+    }
+    a.equal(method, "bots.chats");
+    return {ok:true, result:{chats:[{id:"chat", home:true, homeOf:"owner", closed:false}]}};
+  }});
+  a.deepEqual(calls, ["bots.chats", "agentSession.history"]);
+  a.deepEqual(result,{status:"ranked",order:[1,2,0]});
+  a.ok(!JSON.stringify(result).includes("PRIVATE_HOME_CANARY"));
+  await a.rejects(run({...op, Chat:"other"}, fake(page)));
+})().catch(error => { console.error(error); process.exitCode=1; });
+`
+	cmd := exec.Command(electron, "-e", script, writeProofTestHelper(t))
+	cmd.Env = append(os.Environ(), "ELECTRON_RUN_AS_NODE=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("rank fixture: %v\n%s", err, out)
+	}
+}

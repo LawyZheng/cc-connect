@@ -21,6 +21,7 @@ const electron = "/Applications/Orca.app/Contents/MacOS/Orca"
 var helper string
 
 type operation struct {
+	Candidates     []string        `json:"candidates,omitempty"`
 	Action         string          `json:"action"`
 	ID             string          `json:"id,omitempty"`
 	Text           string          `json:"text,omitempty"`
@@ -39,6 +40,7 @@ type turnProof struct {
 }
 
 type helperResult struct {
+	Order          []int           `json:"order,omitempty"`
 	ExportIdentity string          `json:"exportIdentity,omitempty"`
 	File           []byte          `json:"file,omitempty"`
 	Status         string          `json:"status"`
@@ -123,6 +125,8 @@ func (a *Agent) runHelper(parent context.Context, op operation) (helperResult, e
 
 func validResult(action string, r helperResult) bool {
 	switch action {
+	case "rank_home":
+		return r.Status == "ranked" && len(r.Order) > 0 && r.Text == ""
 	case "probe":
 		return r.Status == "ready"
 	case "cancel":
