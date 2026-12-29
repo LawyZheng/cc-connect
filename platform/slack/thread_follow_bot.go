@@ -3,6 +3,7 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"time"
 
@@ -41,7 +42,8 @@ func (p *Platform) ownThreadReply(data slackevents.EventsAPIEvent, payload json.
 	if json.Unmarshal(*cb.InnerEvent, &event) != nil || event.Type != "message" ||
 		(event.Subtype != "" && event.Subtype != "bot_message" && event.Subtype != "thread_broadcast") ||
 		(event.ChannelType != "" && event.ChannelType != "channel" && event.ChannelType != "group") ||
-		!validPolicyID(event.Channel, "CG") || event.Hidden || presentJSON(event.Edited) ||
+		!validPolicyID(event.Channel, "CG") ||
+		(!p.mentions.anyChannel && !slices.Contains(p.mentions.channels, event.Channel)) || event.Hidden || presentJSON(event.Edited) ||
 		p.mentionBotID == "" || event.Bot != p.mentionBotID ||
 		(event.User != "" && event.User != p.mentionBot) || (event.App != "" && event.App != cb.APIAppID) ||
 		(event.Team != "" && event.Team != cb.TeamID) || (event.UserTeam != "" && event.UserTeam != cb.TeamID) ||
@@ -60,7 +62,7 @@ func (p *Platform) ownThreadReply(data slackevents.EventsAPIEvent, payload json.
 	if !slackEventInWindow(time.Unix(seconds, micros*1000), time.Now(), 5*time.Minute) {
 		return core.BoundOrigin{}, false
 	}
-	return core.BoundOrigin{App: cb.APIAppID, Team: cb.TeamID, Channel: event.Channel, Thread: event.Thread}, true
+	return core.BoundOrigin{App: cb.APIAppID, Team: cb.TeamID, Channel: event.Channel, Thread: event.Thread, Timestamp: event.Timestamp}, true
 }
 
 func (r *followRuntime) followOwnReply(o core.BoundOrigin) error {
@@ -70,5 +72,12 @@ func (r *followRuntime) followOwnReply(o core.BoundOrigin) error {
 	if err != nil || !ok {
 		return err
 	}
-	return r.store.activateFromBotReply(ctx, o)
+	// A Socket Mode echo can arrive before chat.postMessage returns.
+	// Wait for the same delivery gate used to record the receipt.
+	gate := r.gate(o)
+	gate.Lock()
+	defer gate.Unlock()
+	commit, done := context.WithTimeout(r.ctx, 2500*time.Millisecond)
+	defer done()
+	return r.store.activateFromBotReply(commit, o)
 }

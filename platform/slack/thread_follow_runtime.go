@@ -542,6 +542,12 @@ func (r *followRuntime) respond(turn followTurn) {
 			r.react(send, o, "heavy_check_mark", true)
 		}
 	case "reply":
+		if turn.delegated != nil {
+			if err := r.store.markDelegatedPost(send, o); err != nil {
+				slog.Warn("slack: delegated post attempt could not be recorded")
+				return
+			}
+		}
 		receipt, err := r.post(send, o, text)
 		if err != nil {
 			slog.Warn("slack: follow post receipt unavailable")
