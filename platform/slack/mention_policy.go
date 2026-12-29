@@ -327,6 +327,18 @@ func (p *Platform) dispatchStrictEvent(data slackevents.EventsAPIEvent, payload 
 			p.handler(p, message)
 		}
 	}
+	if p.follow != nil && p.followConfig.enabled {
+		if origin, ok := p.ownThreadReply(data, payload); ok {
+			p.follow.enqueue(followRoot{origin.Channel, origin.Thread}, func() {
+				if err := p.follow.followOwnReply(origin); err != nil {
+					slog.Warn("slack: bot reply follow activation unavailable")
+					return
+				}
+				ack()
+			})
+			return
+		}
+	}
 	if input, delegated := p.delegatedInput(data); delegated {
 		if p.follow == nil || input.delegated == nil {
 			ack()

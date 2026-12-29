@@ -108,6 +108,24 @@ func (s *followStore) active(ctx context.Context, o core.BoundOrigin) (bool, err
 	return active, err
 }
 
+// A bot echo is passive. After an explicit unfollow, the existing owner
+// seed path can restore participation. Echoes can arrive after revocation
+// even when Slack assigned them a later timestamp.
+func (s *followStore) activateFromBotReply(ctx context.Context, o core.BoundOrigin) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO followed_threads (app, team, channel, root)
+		SELECT ?, ?, ?, ?
+		WHERE NOT EXISTS (
+			SELECT 1 FROM follow_messages
+			WHERE app=? AND team=? AND channel=? AND root=? AND state='revoked'
+		)
+		ON CONFLICT DO NOTHING`, append(followKey(o), followKey(o)...)...)
+	if err != nil {
+		return fmt.Errorf("slack: activate thread from bot reply: %w", err)
+	}
+	return nil
+}
+
 // admit persists the complete input before a socket acknowledgment. Inactive
 // roots can admit an explicitly authorized seed or a delegated mention.
 func (s *followStore) admit(ctx context.Context, o core.BoundOrigin, input string, seed bool, files ...string) (bool, error) {
