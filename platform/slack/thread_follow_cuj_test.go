@@ -190,7 +190,8 @@ func (f *followFixture) handle(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 		write(map[string]any{"ok": true, "channel": map[string]any{
-			"id": channel, "is_channel": true, "is_member": true, "is_ext_shared": channel == "CEXT",
+			"id": channel, "is_channel": !strings.HasPrefix(channel, "G"), "is_group": strings.HasPrefix(channel, "G"),
+			"is_member": channel != "CNONMEMBER", "is_ext_shared": channel == "CEXT" || channel == "CSHARED",
 		}})
 	case "/reactions.add", "/reactions.remove":
 		f.record(followCall{method: req.URL.Path, channel: req.FormValue("channel"),
@@ -346,13 +347,21 @@ func (f *followFixture) write(socket *websocket.Conn, seq, root int64, eventID, 
 
 func (f *followFixture) ack(socket *websocket.Conn, expected string) {
 	f.t.Helper()
+	if got := f.readAck(socket); got != expected {
+		f.t.Fatalf("Socket Mode acknowledgement %q, want %q", got, expected)
+	}
+}
+
+func (f *followFixture) readAck(socket *websocket.Conn) string {
+	f.t.Helper()
 	_ = socket.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var ack struct {
 		ID string `json:"envelope_id"`
 	}
-	if err := socket.ReadJSON(&ack); err != nil || ack.ID != expected {
-		f.t.Fatalf("Socket Mode acknowledgement %+v, %v", ack, err)
+	if err := socket.ReadJSON(&ack); err != nil {
+		f.t.Fatalf("Socket Mode acknowledgement: %v", err)
 	}
+	return ack.ID
 }
 
 func followWait[T any](t *testing.T, ch <-chan T) T {
@@ -691,6 +700,7 @@ func TestCUJ_S4_SlackConfirmedOwnerContext(t *testing.T) {
 }
 
 func TestCUJ_S6_SlackDelegatedMentionsStayTextOnly(t *testing.T) {
+	t.Run("reply echoes remain one-shot", testDelegatedReplyEchoes)
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("follow=%t", enabled), func(t *testing.T) {
 			f := newFollowFixture(t)
@@ -1025,4 +1035,198 @@ func TestCUJ_S8_SlackSharedPoolDispatchesIndependentRoots(t *testing.T) {
 	}
 	f.post("CONE", f.timestamp(1), "fixture next A")
 	waitFollowState(t, p, f.timestamp(4), "confirmed")
+}
+
+func TestThreadFollowOwnBotReplyThroughSocket(t *testing.T) {
+	f := newFollowFixture(t)
+	opts := f.options()
+	opts["mention_channels"] = []any{"CONE", "CTWO", "GPRIVATE", "CEXT", "CSHARED", "CNONMEMBER"}
+	p, engine, socket := f.connect(opts, &followTestAgent{prompts: make(chan string, 16)})
+	own := map[string]any{"bot_id": "BTEST", "app_id": "ATEST"}
+	check := func(p *Platform, channel string, root int64, want bool) {
+		t.Helper()
+		got, err := p.follow.store.active(context.Background(), core.BoundOrigin{
+			App: "ATEST", Team: "TTEST", Channel: channel, Thread: f.timestamp(root),
+		})
+		if err != nil || got != want {
+			t.Fatalf("follow state for %s/%d = %v, %v; want %v", channel, root, got, err, want)
+		}
+	}
+	for i, tc := range []struct {
+		channel string
+		user    string
+		root    int64
+		fields  map[string]any
+	}{
+		{"CONE", "UBOT", 0, own},
+		{"CEXT", "UBOT", 1, own},
+		{"CSHARED", "UBOT", 1, own},
+		{"CNONMEMBER", "UBOT", 1, own},
+		{"COTHER", "UBOT", 1, own},
+		{"DTEST", "UBOT", 1, own},
+		{"CONE", "UBOT", 1, map[string]any{"bot_id": "BOTHER", "app_id": "ATEST"}},
+		{"CONE", "UBOT", 1, map[string]any{"bot_id": "BTEST", "app_id": "ASENDER"}},
+		{"CONE", "UOWNER", 1, own},
+		{"CONE", "UBOT", 1, map[string]any{"bot_id": "BTEST", "source_team": "TOUTSIDE"}},
+		{"CONE", "UBOT", 1, map[string]any{"bot_id": "BTEST", "subtype": "message_changed"}},
+		{"CONE", "UBOT", 1, map[string]any{"bot_id": "BTEST", "bot_profile": map[string]any{"id": "BOTHER"}}},
+	} {
+		seq := int64(i + 10)
+		f.ack(socket, f.write(socket, seq, tc.root, fmt.Sprintf("EVNEG%d", i), tc.channel, tc.user, "<@UBOT> ignore", "message", tc.fields))
+		root := tc.root
+		if root == 0 {
+			root = seq
+		}
+		check(p, tc.channel, root, false)
+	}
+	f.ack(socket, f.write(socket, 30, 1, "EVOWN", "CONE", "UBOT", "<@UBOT> external reply", "message", own))
+	check(p, "CONE", 1, true)
+	f.ack(socket, f.write(socket, 30, 1, "EVOWNDUP", "CONE", "UBOT", "<@UBOT> external reply", "thread_broadcast", own))
+	f.ack(socket, f.write(socket, 31, 2, "EVOWNPRIVATE", "GPRIVATE", "", "second external reply", "message",
+		map[string]any{"bot_id": "BTEST", "channel_type": "group", "subtype": "bot_message"}))
+	check(p, "GPRIVATE", 2, true)
+	var queued int
+	if err := p.follow.store.db.QueryRow("SELECT COUNT(*) FROM follow_messages").Scan(&queued); err != nil || queued != 0 {
+		t.Fatalf("bot replies wrote %d turns: %v", queued, err)
+	}
+	f.auditMu.Lock()
+	effects := len(f.audit)
+	f.auditMu.Unlock()
+	if effects != 0 {
+		t.Fatalf("bot callbacks produced %d Slack posts or reactions", effects)
+	}
+
+	if err := engine.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	p, _, socket = f.connect(opts, &followTestAgent{prompts: make(chan string, 16)})
+	check(p, "GPRIVATE", 2, true)
+	f.send(socket, 32, 1, "EVHUMAN", "CONE", "UCOWORKER", "follow-up without a mention", "message")
+	f.post("CONE", f.timestamp(1), "follow reply: follow-up without a mention")
+	waitFollowState(t, p, f.timestamp(32), "confirmed")
+	_ = followWait(t, f.inference)
+	f.send(socket, 33, 1, "EVTHANKSOWN", "CONE", "UCOWORKER", "thanks", "message")
+	if prompt := followWait(t, f.inference); !strings.Contains(prompt, "follow-up without a mention") {
+		t.Fatal("follow-up did not use existing thread history")
+	}
+	waitFollowState(t, p, f.timestamp(33), "confirmed")
+	for {
+		call := followWait(t, f.calls)
+		if call.trigger == f.timestamp(33) && call.method == "/reactions.add" && call.text == "+1" {
+			break
+		}
+	}
+	f.send(socket, 35, 1, "EVUNFOLLOWOWN", "CONE", "UOWNER", "/unfollow", "message")
+	f.ack(socket, f.write(socket, 34, 1, "EVLATEOWN", "CONE", "UBOT", "delayed echo", "message", own))
+	f.ack(socket, f.write(socket, 10001, 1, "EVLOCALECHO", "CONE", "UBOT", "follow reply: follow-up without a mention", "message", own))
+	check(p, "CONE", 1, false)
+	f.send(socket, 36, 1, "EVAFTERSTOP", "CONE", "UCOWORKER", "should be ignored", "message")
+	if err := p.follow.store.db.QueryRow("SELECT COUNT(*) FROM follow_messages WHERE ts=?", f.timestamp(36)).Scan(&queued); err != nil || queued != 0 {
+		t.Fatalf("follow-up after unfollow wrote %d turns: %v", queued, err)
+	}
+}
+
+func testDelegatedReplyEchoes(t *testing.T) {
+	for _, tc := range []struct {
+		name, user, request, state string
+		extra                      map[string]any
+		early, restart             bool
+	}{
+		{name: "guest confirmed", user: "UGUEST", request: "guest request", state: "confirmed"},
+		{name: "app early", user: "UAPP", request: "hold post", state: "confirmed", early: true,
+			extra: map[string]any{"app_id": "ASENDER", "bot_id": "BSENDER"}},
+		{name: "guest early uncertain", user: "UGUEST", request: "hold post uncertain", state: "uncertain", early: true, restart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFollowFixture(t)
+			opts := f.options()
+			opts["mention_guest_senders"] = []string{"UGUEST"}
+			opts["mention_sender_app"] = "ASENDER"
+			opts["allow_from"] = "UOWNER,UGUEST,ASENDER"
+			var releasePost func()
+			if tc.early {
+				f.postSeen, f.postRelease = make(chan struct{}, 1), make(chan struct{})
+				var release sync.Once
+				releasePost = func() { release.Do(func() { close(f.postRelease) }) }
+				defer releasePost()
+			}
+			testDelegatedReplyEcho(t, f, opts, tc.user, tc.request, tc.state, tc.extra, releasePost, tc.restart)
+		})
+	}
+	t.Run("guest inference failed before posting", func(t *testing.T) {
+		f := newFollowFixture(t)
+		opts := f.options()
+		opts["mention_guest_senders"] = []string{"UGUEST"}
+		opts["allow_from"] = "UOWNER,UGUEST"
+		p, _, socket := f.connect(opts, &followTestAgent{prompts: make(chan string, 16)})
+		f.send(socket, 1, 0, "EVFAIL", "CONE", "UGUEST", "<@UBOT> invalid tool", "message")
+		waitFollowState(t, p, f.timestamp(1), "uncertain")
+		f.ack(socket, f.write(socket, 2, 1, "EVINDEPENDENT", "CONE", "UBOT", "duty follow-up", "message",
+			map[string]any{"bot_id": "BTEST", "app_id": "ATEST"}))
+		o := core.BoundOrigin{App: "ATEST", Team: "TTEST", Channel: "CONE", Thread: f.timestamp(1)}
+		if active, err := p.follow.store.active(context.Background(), o); err != nil || !active {
+			t.Fatalf("a failed inference without a post blocked an independent reply: %v, %v", active, err)
+		}
+	})
+}
+
+func testDelegatedReplyEcho(t *testing.T, f *followFixture, opts map[string]any, user, request, state string, extra map[string]any, release func(), restart bool) {
+	t.Helper()
+	p, engine, socket := f.connect(opts, &followTestAgent{prompts: make(chan string, 16)})
+	f.ack(socket, f.write(socket, 5, 1, "EVDELEGATED", "CONE", user, "<@UBOT> "+request, "message", extra))
+	echo := "follow reply: " + request
+	f.post("CONE", f.timestamp(1), echo)
+	own := map[string]any{"bot_id": "BTEST", "app_id": "ATEST"}
+	if release != nil {
+		followWait(t, f.postSeen)
+	} else {
+		waitFollowState(t, p, f.timestamp(5), state)
+	}
+	echoEnvelope := f.write(socket, 10001, 1, "EVECHO", "CONE", "UBOT", echo, "message", own)
+	if release == nil {
+		f.ack(socket, echoEnvelope)
+	} else {
+		// A different root reaches ingress while the delegated post still
+		// has no receipt. A buggy implementation can acknowledge the echo
+		// before the barrier, so accept either order for this check.
+		barrier := f.write(socket, 10002, 2, "EVBARRIER", "CTWO", "UBOT", "other root", "message", own)
+		first := f.readAck(socket)
+		switch first {
+		case echoEnvelope:
+			f.ack(socket, barrier)
+			release()
+		case barrier:
+			release()
+			f.ack(socket, echoEnvelope)
+		default:
+			t.Fatalf("unexpected acknowledgement %q", first)
+		}
+	}
+	waitFollowState(t, p, f.timestamp(5), state)
+	if restart {
+		if err := engine.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		p, _, socket = f.connect(opts, &followTestAgent{prompts: make(chan string, 16)})
+		f.ack(socket, f.write(socket, 10001, 1, "EVREPLAY", "CONE", "UBOT", echo, "thread_broadcast", own))
+	}
+	o := core.BoundOrigin{App: "ATEST", Team: "TTEST", Channel: "CONE", Thread: f.timestamp(1)}
+	if active, err := p.follow.store.active(context.Background(), o); err != nil || active {
+		t.Fatalf("delegated reply echo activated ambient follow: %v, %v", active, err)
+	}
+	f.send(socket, 10003, 1, "EVAMBIENT", "CONE", "UCOWORKER", "ambient after a delegated reply", "message")
+	var rows int
+	if err := p.follow.store.db.QueryRow("SELECT COUNT(*) FROM follow_messages WHERE ts=?", f.timestamp(10003)).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("ambient turn after delegated reply: %d, %v", rows, err)
+	}
+	// A different confirmed receipt timestamp, or a Slack timestamp before
+	// the delegated request itself, distinguishes an independent post.
+	independent := int64(10004)
+	if state == "uncertain" {
+		independent = 4
+	}
+	f.ack(socket, f.write(socket, independent, 1, "EVINDEPENDENT", "CONE", "UBOT", echo, "message", own))
+	if active, err := p.follow.store.active(context.Background(), o); err != nil || !active {
+		t.Fatalf("independent bot reply did not activate follow: %v, %v", active, err)
+	}
 }

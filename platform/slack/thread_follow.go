@@ -75,6 +75,10 @@ func openFollowStore(path string) (*followStore, error) {
 			sender_app TEXT NOT NULL, bot_id TEXT NOT NULL,
 			PRIMARY KEY (app, team, event)
 		);
+		CREATE TABLE IF NOT EXISTS follow_delegated_posts (
+			app TEXT NOT NULL, team TEXT NOT NULL, event TEXT NOT NULL, attempted INTEGER NOT NULL,
+			PRIMARY KEY (app, team, event)
+		);
 		CREATE TABLE IF NOT EXISTS follow_owner_answers (
 			app TEXT NOT NULL, team TEXT NOT NULL, event TEXT NOT NULL,
 			receipt TEXT NOT NULL, answer TEXT NOT NULL,
@@ -106,6 +110,37 @@ func (s *followStore) active(ctx context.Context, o core.BoundOrigin) (bool, err
 		SELECT 1 FROM followed_threads WHERE app=? AND team=? AND channel=? AND root=?
 	)`, followKey(o)...).Scan(&active)
 	return active, err
+}
+
+// A bot echo is passive. After an explicit unfollow, the existing owner
+// seed path can restore participation. Echoes can arrive after revocation
+// even when Slack assigned them a later timestamp. An unverified delegated
+// post could have produced any subsequent echo on its root. Older uncertain
+// rows lack attempt records and are treated as ambiguous too.
+func (s *followStore) activateFromBotReply(ctx context.Context, o core.BoundOrigin) error {
+	_, err := s.db.ExecContext(ctx, `
+		WITH reply (app, team, channel, root, ts) AS (VALUES (?, ?, ?, ?, ?))
+		INSERT INTO followed_threads (app, team, channel, root)
+		SELECT r.app, r.team, r.channel, r.root FROM reply r
+		WHERE NOT EXISTS (
+			SELECT 1 FROM follow_messages m
+			WHERE m.app=r.app AND m.team=r.team AND m.channel=r.channel AND m.root=r.root
+				AND m.state='revoked'
+		) AND NOT EXISTS (
+			SELECT 1 FROM follow_messages m
+			JOIN follow_delegated_mentions d USING (app, team, event)
+			LEFT JOIN follow_delegated_posts p USING (app, team, event)
+			WHERE m.app=r.app AND m.team=r.team AND m.channel=r.channel AND m.root=r.root
+				AND (m.receipt=r.ts OR (m.ts<r.ts AND m.receipt='' AND (
+					(m.state='uncertain' AND p.event IS NULL) OR
+					(m.state IN ('reserved', 'uncertain') AND p.attempted=1)
+				)))
+		)
+		ON CONFLICT DO NOTHING`, append(followKey(o), o.Timestamp)...)
+	if err != nil {
+		return fmt.Errorf("slack: activate thread from bot reply: %w", err)
+	}
+	return nil
 }
 
 // admit persists the complete input before a socket acknowledgment. Inactive
@@ -155,6 +190,10 @@ func (s *followStore) admitTurn(ctx context.Context, input followInput) (bool, e
 		if _, err := tx.ExecContext(ctx, `INSERT INTO follow_delegated_mentions VALUES (?, ?, ?, ?, ?)`,
 			o.App, o.Team, o.Event, input.delegated.app, input.delegated.botID); err != nil {
 			return false, fmt.Errorf("slack: record delegated mention: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO follow_delegated_posts VALUES (?, ?, ?, 0)`,
+			o.App, o.Team, o.Event); err != nil {
+			return false, fmt.Errorf("slack: initialize delegated post record: %w", err)
 		}
 	}
 	for _, file := range input.files {
@@ -228,6 +267,17 @@ func (s *followStore) complete(ctx context.Context, o core.BoundOrigin, final st
 		return fmt.Errorf("slack: incomplete follow reply")
 	}
 	return s.completeFollowPost(ctx, o, final, receipt)
+}
+
+// Record that a delegated reservation can produce an echo before sending.
+func (s *followStore) markDelegatedPost(ctx context.Context, o core.BoundOrigin) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO follow_delegated_posts VALUES (?, ?, ?, 1)
+		ON CONFLICT (app, team, event) DO UPDATE SET attempted=1`, o.App, o.Team, o.Event)
+	if err != nil {
+		return fmt.Errorf("slack: record delegated post attempt: %w", err)
+	}
+	return nil
 }
 
 // A transport notice has a verified receipt but supplies no model history.
