@@ -400,8 +400,14 @@ a real workspace.
 
 ### Existing Orca Bot tools for shared replies
 
-For standard-mode OrcaBot, configure a shared chat pool in place of the model
-and provider options. Keep the existing strict policy and private follow database.
+For standard-mode OrcaBot, configure a shared chat pool with the existing
+strict policy and private follow database. To evaluate ordinary automated
+replies, pair the pool with a text responder. Set `thread_follow_model` and
+choose either `thread_follow_model_url` for a numeric loopback completion
+endpoint or the pinned `thread_follow_hermes_*` provider options above.
+The text responder handles ordinary automated replies only when paired
+with a pool. Human shared requests and authorized delegated mentions
+continue to use the pool.
 
 ```toml
 thread_follow = true
@@ -459,9 +465,29 @@ Channel turns suppress agent progress and interactive permission prompts.
 Tools already authorized by the agent remain available. Use the owner DM for
 interactive approvals and media output.
 
-Within a followed root, same-workspace human replies enter a durable FIFO
-without a mention. Different roots run independently for text-only follow-up
-turns, and owner DMs use the existing engine. An explicit owner mention
+Within an active, eligible internal root, ordinary replies enter a durable
+FIFO. This includes guests and automated senders, even when a bot event has
+only Slack app or bot IDs. Replies can mention other users or omit mentions
+entirely. The responder uses the message text and can receive an inert
+indication of a file-only or rich-content-only message. It does not receive
+attachment IDs, private URLs, attachment contents, or block actions.
+Direct mentions of the bot, including rendered mentions in blocks and
+attachments, still require the existing owner, guest, or app authorization.
+
+The text responder receives the originating Slack app, bot, or user
+identity for automated replies. The bridge supplies no tools or owner
+history to these requests. The native OrcaBot chat API uses the chat's
+existing tool authority, so the bridge keeps ordinary automated replies
+out of the shared pool. Pool-only installations settle those turns silently
+until a text responder is configured.
+
+Automated text repeated within one minute of a visible response attempt
+settles silently. Within each thread, a run of automated interaction can
+produce up to three text replies, including attempts with uncertain
+delivery. Further messages are evaluated and can still receive reactions.
+An intervening verified human turn or a five-minute gap between processed
+automated messages starts a new run. The guard persists across restarts. The bot's own message echoes only register follow state. Different roots run independently, and owner DMs
+use the existing engine. An explicit owner mention
 continues to use the owner agent, so that agent's own concurrency and Home
 session constraints still apply. OrcaBot serializes turns within one verified
 Home, including overlapping owner mentions and DMs to that Home. Use `@bot /unfollow` in the thread to revoke

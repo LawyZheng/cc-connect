@@ -150,6 +150,9 @@ func (a *sessionAgent) releaseShared(scope *sharedChat) {
 }
 
 func (a *sessionAgent) SharedAnswer(parent context.Context, chats []string, origin core.SharedReplyOrigin, text string, history ...core.SharedExchange) (string, error) {
+	if origin.Automated {
+		return "", errors.New("orcabot: automated requests require a tool-free responder")
+	}
 	if len(chats) == 0 || len(chats) > 32 || origin.App == "" || origin.Team == "" ||
 		origin.Channel == "" || origin.Thread == "" || (origin.User == "" && origin.SenderApp == "") || origin.Event == "" || strings.TrimSpace(text) == "" ||
 		strings.HasPrefix(strings.TrimSpace(text), "/") {

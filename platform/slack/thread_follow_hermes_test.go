@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 func TestThreadFollowHermesNamedProviderSubprocess(t *testing.T) {
@@ -71,6 +73,18 @@ func TestThreadFollowHermesNamedProviderSubprocess(t *testing.T) {
 			return
 		case "unavailable":
 			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if strings.Contains(mode, "synthetic paired update") {
+			if !strings.Contains(mode, "Automated Slack sender AFIXTURE BFIXTURE") || strings.Contains(mode, "same_channel_history") {
+				t.Error("automated identity or tool-free context did not reach the pinned model")
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "pinned", "choices": []any{
+				map[string]any{"finish_reason": "stop", "message": map[string]any{
+					"role": "assistant", "content": `{"action":"reply","text":"pinned automated reply"}`,
+					"tool_calls": nil, "function_call": nil,
+				}},
+			}})
 			return
 		}
 		model, finish := "pinned", "stop"
@@ -263,4 +277,43 @@ def resolve_provider_client(provider, model):
 			}
 		})
 	}
+	t.Run("shared_pool_routing", func(t *testing.T) {
+		f := newFollowFixture(t)
+		opts := f.options()
+		opts["thread_follow_bot_chats"] = []string{"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}
+		opts["thread_follow_model"] = "pinned"
+		opts["thread_follow_hermes_provider"] = config.provider
+		opts["thread_follow_hermes_python"] = config.python
+		opts["thread_follow_hermes_workspace"] = config.workspace
+		opts["thread_follow_hermes_profile"] = config.profile
+		opts["thread_follow_hermes_base_url"] = config.baseURL
+		if _, err := New(opts); err == nil {
+			t.Fatal("pool accepted both text transports")
+		}
+		delete(opts, "thread_follow_model_url")
+		delete(opts, "thread_follow_model")
+		if _, err := New(opts); err == nil {
+			t.Fatal("pool accepted pinned provider without a model")
+		}
+		opts["thread_follow_model"] = "pinned"
+		agent := &sharedFollowAgent{
+			followTestAgent: &followTestAgent{prompts: make(chan string, 8)},
+			requests:        make(chan core.SharedReplyOrigin, 8),
+			history:         make(chan []core.SharedExchange, 8),
+		}
+		p, _, socket := f.connect(opts, agent)
+		f.send(socket, 1, 0, "EVPAIRSEED", "CONE", "UOWNER", "<@UBOT> seed", "app_mention")
+		f.post("CONE", f.timestamp(1), "owner tool final")
+		waitFollowState(t, p, f.timestamp(1), "confirmed")
+		before := calls.Load()
+		f.ack(socket, f.write(socket, 2, 1, "EVPAIRBOT", "CONE", "", "synthetic paired update", "message",
+			map[string]any{"subtype": "bot_message", "app_id": "AFIXTURE", "bot_id": "BFIXTURE", "user": nil}))
+		f.post("CONE", f.timestamp(1), "pinned automated reply")
+		waitFollowState(t, p, f.timestamp(2), "confirmed")
+		f.send(socket, 3, 1, "EVPAIRHUMAN", "CONE", "UCOWORKER", "routine status update", "message")
+		f.post("CONE", f.timestamp(1), "Fixture completed the routine update.")
+		if o := followWait(t, agent.requests); o.Event != "EVPAIRHUMAN" || calls.Load() != before+1 {
+			t.Fatalf("model and pool routing crossed: %+v, pinned requests=%d", o, calls.Load()-before)
+		}
+	})
 }

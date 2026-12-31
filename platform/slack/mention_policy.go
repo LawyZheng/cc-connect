@@ -339,6 +339,12 @@ func (p *Platform) dispatchStrictEvent(data slackevents.EventsAPIEvent, payload 
 			return
 		}
 	}
+	if p.follow != nil && p.followConfig.enabled {
+		if input, ok := p.follow.participantInput(data, payload); ok {
+			p.enqueueFollow(input, ack)
+			return
+		}
+	}
 	if input, delegated := p.delegatedInput(data); delegated {
 		if p.follow == nil || input.delegated == nil {
 			ack()
@@ -361,11 +367,15 @@ func (p *Platform) dispatchStrictEvent(data slackevents.EventsAPIEvent, payload 
 		p.follow.enqueue(followRoot{channel: dm.Channel}, legacy)
 		return
 	}
-	input, ok := p.follow.followInput(data, payload)
+	input, ok := p.follow.ownerFollowInput(data, payload)
 	if !ok {
 		ack()
 		return
 	}
+	p.enqueueFollow(input, ack)
+}
+
+func (p *Platform) enqueueFollow(input followInput, ack func()) {
 	p.follow.enqueue(followRoot{input.origin.Channel, input.origin.Thread}, func() {
 		if err := p.follow.admit(input); err != nil {
 			slog.Warn("slack: follow admission unavailable")

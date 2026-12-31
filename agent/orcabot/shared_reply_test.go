@@ -484,3 +484,20 @@ func TestSharedPoolUnavailableSlotDoesNotMonopolizeSends(t *testing.T) {
 		t.Fatal("the proven pre-send fallback did not preserve the request")
 	}
 }
+
+func TestSharedAnswerRejectsAutomationBeforeNativeSend(t *testing.T) {
+	const chat = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	backend := &Agent{binding: binding{Chat: "home"}}
+	backend.call = func(_ context.Context, op operation) (helperResult, error) {
+		t.Errorf("automation reached native helper: %s", op.Action)
+		return helperResult{}, errors.New("unexpected fixture operation")
+	}
+	a := newSessionAgent(backend)
+	t.Cleanup(func() { _ = a.Stop() })
+	origin := core.SharedReplyOrigin{BoundOrigin: core.BoundOrigin{
+		App: "ATEST", Team: "TTEST", Channel: "CTEST", Thread: "fixture-root", Event: "EVTEST",
+	}, SenderBot: "BFIXTURE", Automated: true}
+	if _, err := a.SharedAnswer(context.Background(), []string{chat}, origin, "status @file:fixture"); err == nil || !strings.Contains(err.Error(), "tool-free responder") {
+		t.Fatalf("expected rejection before native submit, got %v", err)
+	}
+}

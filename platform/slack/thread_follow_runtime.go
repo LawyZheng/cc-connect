@@ -57,11 +57,8 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("slack: thread_follow requires an absolute database path")
 	}
+	var chats []string
 	if raw, exists := opts["thread_follow_bot_chats"]; exists {
-		if hermes != nil || base != "" || model != "" {
-			return nil, errors.New("slack: select only one thread follow responder")
-		}
-		var chats []string
 		switch values := raw.(type) {
 		case []any:
 			for _, value := range values {
@@ -85,7 +82,9 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 			}
 			used[chat] = true
 		}
-		return &followConfig{enabled: enabled, database: path, sharedChats: chats}, nil
+		if base == "" && model == "" && hermes == nil {
+			return &followConfig{enabled: enabled, database: path, sharedChats: chats}, nil
+		}
 	}
 	if strings.TrimSpace(model) == "" {
 		return nil, errors.New("slack: thread follow requires a model name")
@@ -101,7 +100,7 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 	} else if base != "" {
 		return nil, errors.New("slack: select only one thread follow inference transport")
 	}
-	return &followConfig{enabled: enabled, database: path, completion: completion, model: model, hermes: hermes}, nil
+	return &followConfig{enabled: enabled, database: path, completion: completion, model: model, hermes: hermes, sharedChats: chats}, nil
 }
 
 type followRoot struct{ channel, thread string }
@@ -224,14 +223,16 @@ func (r *followRuntime) drain(root core.BoundOrigin) {
 // followInput recognizes channel text separately from the privileged engine
 // route. Syntactic validation precedes Slack's user and conversation lookups.
 type followInput struct {
-	origin    core.BoundOrigin
-	text      string
-	seed      bool
-	files     []string
-	delegated *delegatedSender
+	origin      core.BoundOrigin
+	text        string
+	seed        bool
+	files       []string
+	delegated   *delegatedSender
+	participant bool
+	automated   *delegatedSender
 }
 
-func (r *followRuntime) followInput(data slackevents.EventsAPIEvent, payload json.RawMessage) (followInput, bool) {
+func (r *followRuntime) ownerFollowInput(data slackevents.EventsAPIEvent, payload json.RawMessage) (followInput, bool) {
 	p := r.platform
 	o, text, mention := mentionInput(data, true)
 	if !mention {
@@ -266,16 +267,13 @@ func (r *followRuntime) followInput(data slackevents.EventsAPIEvent, payload jso
 	tag := "<@" + p.mentionBot + ">"
 	before, after, addressed := strings.Cut(text, tag)
 	seed := addressed && o.User == p.mentions.owner && core.AllowList(p.allowFrom, o.User)
-	if addressed {
-		text = before + after
-	}
-	if seed {
-		o.Thread = threadRootTS(o.Thread, o.Timestamp)
-	} else if o.Thread == "" || o.Thread == o.Timestamp {
+	if !seed {
 		return followInput{}, false
 	}
+	text = before + after
+	o.Thread = threadRootTS(o.Thread, o.Timestamp)
 	var files []string
-	if len(inner.Files) > 4 || (len(inner.Files) != 0 && !seed) {
+	if len(inner.Files) > 4 {
 		return followInput{}, false
 	}
 	for _, f := range inner.Files {
@@ -284,9 +282,7 @@ func (r *followRuntime) followInput(data slackevents.EventsAPIEvent, payload jso
 		}
 		files = append(files, f.ID)
 	}
-	seconds, _ := strconv.ParseInt(o.Timestamp[:10], 10, 64)
-	micros, _ := strconv.ParseInt(o.Timestamp[11:], 10, 64)
-	at := time.Unix(seconds, micros*1000)
+	at := followTimestamp(o.Timestamp)
 	text = strings.TrimSpace(text)
 	if !slackEventInWindow(at, time.Now(), 5*time.Minute) ||
 		(text == "" && len(files) == 0) || len(text) > 16000 {
@@ -355,7 +351,7 @@ func (r *followRuntime) admit(input followInput) error {
 		}
 		return err
 	}
-	revoke := text == "/unfollow" && len(input.files) == 0
+	revoke := text == "/unfollow" && len(input.files) == 0 && input.automated == nil
 	if strings.HasPrefix(text, "/") && (!revoke || o.User != r.platform.mentions.owner ||
 		!core.AllowList(r.platform.allowFrom, o.User)) {
 		return nil
@@ -370,9 +366,22 @@ func (r *followRuntime) admit(input followInput) error {
 	if err != nil || !ok {
 		return err
 	}
-	human, err := r.verifiedHuman(ctx, o)
-	if err != nil || !human {
-		return err
+	if input.automated != nil {
+		ok, err := r.verifiedAutomated(ctx, o, *input.automated)
+		if err != nil || !ok {
+			return err
+		}
+	} else {
+		user, err := r.internalUser(ctx, o)
+		if err != nil || user == nil {
+			return err
+		}
+		if user.IsBot || user.IsAppUser {
+			if !input.participant || revoke {
+				return nil
+			}
+			input.automated = &delegatedSender{}
+		}
 	}
 	if revoke {
 		gate := r.gate(o)
@@ -391,7 +400,7 @@ func (r *followRuntime) admit(input followInput) error {
 		}
 		return nil
 	}
-	admitted, err := r.store.admit(ctx, o, text, seed, input.files...)
+	admitted, err := r.store.admitTurn(ctx, input)
 	if admitted {
 		r.kick(o)
 	}
@@ -399,16 +408,39 @@ func (r *followRuntime) admit(input followInput) error {
 }
 
 func (r *followRuntime) verifiedHuman(ctx context.Context, o core.BoundOrigin) (bool, error) {
+	user, err := r.internalUser(ctx, o)
+	return user != nil && !user.IsBot && !user.IsAppUser, err
+}
+
+func (r *followRuntime) verifiedAutomated(ctx context.Context, o core.BoundOrigin, sender delegatedSender) (bool, error) {
+	p := r.platform
+	if (sender.app != "" && (!validPolicyID(sender.app, "A") || sender.app == p.mentions.app)) ||
+		(sender.botID != "" && (!validPolicyID(sender.botID, "B") || sender.botID == p.mentionBotID)) {
+		return false, nil
+	}
+	if o.User == "" {
+		return sender.app != "" || sender.botID != "", nil
+	}
+	user, err := r.internalUser(ctx, o)
+	return user != nil && (user.IsBot || user.IsAppUser), err
+}
+
+func (r *followRuntime) internalUser(ctx context.Context, o core.BoundOrigin) (*slackapi.User, error) {
+	if !validPolicyID(o.User, "UW") || o.User == r.platform.mentionBot {
+		return nil, nil
+	}
 	user, err := r.platform.client.GetUserInfoContext(ctx, o.User)
 	if err != nil {
 		var slackErr slackapi.SlackErrorResponse
 		if errors.As(err, &slackErr) && (slackErr.Err == "user_not_found" || slackErr.Err == "user_not_visible") {
-			return false, nil
+			return nil, nil
 		}
-		return false, err
+		return nil, err
 	}
-	return user != nil && user.ID == o.User && user.TeamID == o.Team && !user.IsBot && !user.IsAppUser &&
-		!user.Deleted && !user.IsStranger && !user.IsInvitedUser, nil
+	if user == nil || user.ID != o.User || user.TeamID != o.Team || user.Deleted || user.IsStranger || user.IsInvitedUser {
+		return nil, nil
+	}
+	return user, nil
 }
 
 func (r *followRuntime) internalChannel(ctx context.Context, o core.BoundOrigin) (bool, error) {
@@ -464,7 +496,9 @@ func (r *followRuntime) respond(turn followTurn) {
 	channel, channelErr := r.allowedChannel(check, o, internal)
 	var actor bool
 	var actorErr error
-	if turn.delegated == nil {
+	if turn.automated != nil {
+		actor, actorErr = r.verifiedAutomated(check, o, *turn.automated)
+	} else if turn.delegated == nil {
 		actor, actorErr = r.verifiedHuman(check, o)
 	} else {
 		actor, actorErr = r.verifiedDelegated(check, o, *turn.delegated)
@@ -473,11 +507,20 @@ func (r *followRuntime) respond(turn followTurn) {
 	if channelErr != nil || actorErr != nil || !channel || !actor {
 		return
 	}
+	if turn.automated == nil && (turn.delegated == nil || turn.delegated.app == "") {
+		if err := r.store.resetAutomatedRun(ctx, o); err != nil {
+			slog.Warn("slack: automated follow run could not be reset")
+		}
+	}
+	startedAt := time.Now()
 	var status, text string
 	var notice bool
 	if turn.seed {
 		status, text, err = r.ownerAnswer(ctx, turn)
-	} else if chats := r.platform.followConfig.sharedChats; len(chats) > 0 {
+	} else if turn.automated != nil && r.platform.followConfig.completion == "" && r.platform.followConfig.hermes == nil {
+		// The native shared chat has tools and no per-request tool restriction.
+		status = "silent"
+	} else if chats := r.platform.followConfig.sharedChats; len(chats) > 0 && turn.automated == nil {
 		status = "reply"
 		source := core.SharedReplyOrigin{BoundOrigin: o}
 		if turn.delegated != nil {
@@ -514,9 +557,13 @@ func (r *followRuntime) respond(turn followTurn) {
 		status, text, err = r.answer(inference, turn)
 		stop()
 	}
-	if err != nil {
+	inferenceFailed := err != nil
+	if inferenceFailed {
 		slog.Warn("slack: follow inference unavailable")
-		return
+		if turn.automated == nil {
+			return
+		}
+		status = "silent"
 	}
 
 	gate.Lock()
@@ -528,6 +575,19 @@ func (r *followRuntime) respond(turn followTurn) {
 		return
 	}
 	if ok, err := r.allowedChannel(send, o, internal); err != nil || !ok {
+		return
+	}
+	if turn.automated != nil {
+		allowed, err := r.store.claimAutomatedOutput(send, o, turn.input, status, startedAt)
+		if err != nil {
+			slog.Warn("slack: automated follow output guard unavailable")
+			return
+		}
+		if !allowed {
+			status = "silent"
+		}
+	}
+	if inferenceFailed {
 		return
 	}
 	switch status {
