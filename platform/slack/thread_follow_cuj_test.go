@@ -1320,8 +1320,7 @@ func TestCUJ_S10_SlackFollowEvaluatesParticipants(t *testing.T) {
 	send(4, 1, "EVPARTLOOP", "", "<@UOWNER> fixture status", bot)
 	assertSafe("<@UOWNER> fixture status")
 	waitFollowState(t, p, f.timestamp(4), "confirmed")
-	// A distinct reaction fits the burst budget. Varying rich/file replies
-	// still reach inference after that budget is exhausted.
+	// Automated reactions do not consume the text reply budget.
 	send(17, 1, "EVPARTBOTTHANKS", "", "thanks", bot)
 	assertSafe("thanks")
 	waitFollowState(t, p, f.timestamp(17), "confirmed")
@@ -1392,7 +1391,7 @@ func TestCUJ_S10_SlackFollowEvaluatesParticipants(t *testing.T) {
 		t.Errorf("rapid automated repeat produced %d total replies, want 1", firstReplies)
 	}
 	if outputs[f.timestamp(5)] != "+1" || outputs[f.timestamp(6)] != "heavy_check_mark" ||
-		outputs[f.timestamp(17)] != "+1" || outputs[f.timestamp(18)] != "" || outputs[f.timestamp(19)] != "" {
+		outputs[f.timestamp(17)] != "+1" || outputs[f.timestamp(18)] != "heavy_check_mark" || outputs[f.timestamp(19)] != "heavy_check_mark" {
 		t.Fatalf("missing participant reactions: %v", outputs)
 	}
 }
@@ -1464,4 +1463,46 @@ func TestCUJ_S12_SlackAutomationWithoutToolFreeResponderStaysSilent(t *testing.T
 	if o := followWait(t, agent.requests); o.Event != "EVSAFEHUMAN" {
 		t.Fatalf("automation reached the native shared pool: %+v", o)
 	}
+}
+
+func TestCUJ_S13_SlackBoundsConsecutiveAutomatedText(t *testing.T) {
+	f := newFollowFixture(t)
+	p, _, socket := f.connect(f.options(), &followTestAgent{prompts: make(chan string, 8)})
+	root := slackTimestampOffset(f.timestamp(1), -140*time.Second)
+	f.ack(socket, f.write(socket, 1, 0, "EVRUNSEED", "CONE", "UOWNER", "<@UBOT> seed", "app_mention", map[string]any{"ts": root}))
+	f.post("CONE", root, "owner tool final")
+	waitFollowState(t, p, root, "confirmed")
+	send := func(seq int64, user, input string, reply bool) string {
+		t.Helper()
+		ts := slackTimestampOffset(f.timestamp(seq), time.Duration(seq*20-160)*time.Second)
+		fields := map[string]any{"ts": ts, "thread_ts": root}
+		if user == "" {
+			fields["subtype"], fields["app_id"], fields["bot_id"], fields["user"] = "bot_message", "AFIXTURE", "BFIXTURE", nil
+		}
+		f.ack(socket, f.write(socket, seq, 1, fmt.Sprintf("EVRUN%d", seq), "CONE", user, input, "message", fields))
+		if payload := followWait(t, f.inference); !strings.Contains(payload, input) {
+			t.Fatalf("ordinary reply was not evaluated: %s", payload)
+		}
+		if reply {
+			f.post("CONE", root, "follow reply: "+input)
+		}
+		waitFollowState(t, p, ts, "confirmed")
+		var receipt string
+		if err := p.follow.store.db.QueryRow("SELECT receipt FROM follow_messages WHERE ts=?", ts).Scan(&receipt); err != nil || (receipt != "") != reply {
+			t.Fatalf("input %q: wrong reply receipt %q, %v", input, receipt, err)
+		}
+		return ts
+	}
+	send(2, "", "first automated answer", true)
+	send(3, "", "second automated answer", true)
+	send(4, "", "third automated answer", true)
+	send(5, "", "fourth automated answer", false)
+	reacted := send(6, "", "read this", false)
+	for {
+		if call := followWait(t, f.calls); call.trigger == reacted && call.text == "heavy_check_mark" {
+			break
+		}
+	}
+	send(7, "UCOWORKER", "thanks", false)
+	send(8, "", "automation after human interaction", true)
 }

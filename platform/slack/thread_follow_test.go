@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -617,25 +618,59 @@ func TestAutomatedParticipantIdentityAndLoopWindowSurviveRestart(t *testing.T) {
 	admit("EVREPEAT", "1000000030.000001")
 	admit("EVLATER", "1000007201.000001")
 	first := reserve("EVFIRST")
-	if ok, err := store.claimAutomatedOutput(ctx, first.origin, first.input); !ok || err != nil {
+	if ok, err := store.claimAutomatedOutput(ctx, first.origin, first.input, "reply", followTimestamp(first.origin.Timestamp)); !ok || err != nil {
 		t.Fatalf("initial output: %t, %v", ok, err)
 	}
-	closeStore()
-	open = false
-	store, unlock, err = startFollowStore(ctx, path)
-	if err != nil {
-		t.Fatal(err)
+	restart := func() {
+		t.Helper()
+		closeStore()
+		open = false
+		store, unlock, err = startFollowStore(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = true
 	}
-	open = true
+	restart()
 	repeat := reserve("EVREPEAT")
-	if ok, err := store.claimAutomatedOutput(ctx, repeat.origin, repeat.input); ok || err != nil {
+	if ok, err := store.claimAutomatedOutput(ctx, repeat.origin, repeat.input, "reply", followTimestamp(repeat.origin.Timestamp)); ok || err != nil {
 		t.Fatalf("rapid repeat after uncertain delivery: %t, %v", ok, err)
 	}
 	if err := store.completeSilent(ctx, repeat.origin); err != nil {
 		t.Fatal(err)
 	}
 	later := reserve("EVLATER")
-	if ok, err := store.claimAutomatedOutput(ctx, later.origin, later.input); !ok || err != nil {
+	if ok, err := store.claimAutomatedOutput(ctx, later.origin, later.input, "reply", followTimestamp(later.origin.Timestamp)); !ok || err != nil {
 		t.Fatalf("independent later message: %t, %v", ok, err)
 	}
+	if err := store.completeSilent(ctx, later.origin); err != nil {
+		t.Fatal(err)
+	}
+	now := followTimestamp(later.origin.Timestamp)
+	check := func(offset time.Duration, status string, want bool) {
+		t.Helper()
+		o := root
+		o.Timestamp = slackTimestampOffset(later.origin.Timestamp, offset)
+		o.Event = fmt.Sprintf("EVRUN%d", offset/time.Second)
+		input := o.Event // Every trigger differs.
+		if ok, err := store.admitTurn(ctx, followInput{origin: o, text: input, automated: &sender}); !ok || err != nil {
+			t.Fatalf("admit %s: %t, %v", o.Event, ok, err)
+		}
+		turn := reserve(o.Event)
+		if ok, err := store.claimAutomatedOutput(ctx, turn.origin, turn.input, status, now.Add(offset)); ok != want || err != nil {
+			t.Fatalf("output at %v: got (%t, %v), want %t", offset, ok, err, want)
+		}
+		if err := store.completeSilent(ctx, turn.origin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(20*time.Second, "reply", true)
+	check(40*time.Second, "reply", true)
+	restart()
+	check(60*time.Second, "reply", false)
+	check(80*time.Second, "thanks", true)
+	check(5*time.Minute, "silent", false)
+	check(6*time.Minute, "reply", false)
+	check(11*time.Minute, "reply", true)
+
 }

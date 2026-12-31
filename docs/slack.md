@@ -401,10 +401,13 @@ a real workspace.
 ### Existing Orca Bot tools for shared replies
 
 For standard-mode OrcaBot, configure a shared chat pool with the existing
-strict policy and private follow database. You can also set both
-`thread_follow_model_url` and `thread_follow_model` to send ordinary
-automated replies to the loopback text responder. The shared pool and the
-Hermes provider options are mutually exclusive.
+strict policy and private follow database. To evaluate ordinary automated
+replies, pair the pool with a text responder. Set `thread_follow_model` and
+choose either `thread_follow_model_url` for a numeric loopback completion
+endpoint or the pinned `thread_follow_hermes_*` provider options above.
+The text responder handles ordinary automated replies only when paired
+with a pool. Human shared requests and authorized delegated mentions
+continue to use the pool.
 
 ```toml
 thread_follow = true
@@ -476,13 +479,14 @@ identity for automated replies. The bridge supplies no tools or owner
 history to these requests. The native OrcaBot chat API uses the chat's
 existing tool authority, so the bridge keeps ordinary automated replies
 out of the shared pool. Pool-only installations settle those turns silently
-until a loopback text responder is configured.
+until a text responder is configured.
 
 Automated text repeated within one minute of a visible response attempt
-settles silently. A separate per-root limit of three visible attempts
-within ten seconds also covers changing text, reactions, and file or
-rich-content indications. The guard persists across restarts and counts
-uncertain attempts. The bot's own message echoes only register follow state. Different roots run independently, and owner DMs
+settles silently. Within each thread, a run of automated interaction can
+produce up to three text replies, including attempts with uncertain
+delivery. Further messages are evaluated and can still receive reactions.
+An intervening verified human turn or a five-minute gap between processed
+automated messages starts a new run. The guard persists across restarts. The bot's own message echoes only register follow state. Different roots run independently, and owner DMs
 use the existing engine. An explicit owner mention
 continues to use the owner agent, so that agent's own concurrency and Home
 session constraints still apply. OrcaBot serializes turns within one verified

@@ -81,6 +81,11 @@ func openFollowStore(path string) (*followStore, error) {
 			sender_app TEXT NOT NULL, bot_id TEXT NOT NULL, attempted INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (app, team, event)
 		);
+		CREATE TABLE IF NOT EXISTS follow_automated_runs (
+			app TEXT NOT NULL, team TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL,
+			last_activity_ms INTEGER NOT NULL, text_attempts INTEGER NOT NULL,
+			PRIMARY KEY (app, team, channel, root)
+		);
 		CREATE TABLE IF NOT EXISTS follow_delegated_posts (
 			app TEXT NOT NULL, team TEXT NOT NULL, event TEXT NOT NULL, attempted INTEGER NOT NULL,
 			PRIMARY KEY (app, team, event)
@@ -300,31 +305,58 @@ func (s *followStore) markDelegatedPost(ctx context.Context, o core.BoundOrigin)
 	return nil
 }
 
-// Claim the visible output before contacting Slack. Repeated text is limited
-// for a minute. A short root-wide burst budget also catches changing text
-// and opaque rich/file messages while leaving isolated exchanges alone.
-func (s *followStore) claimAutomatedOutput(ctx context.Context, o core.BoundOrigin, input string) (bool, error) {
-	const burstWindow = 10 * time.Second
-	const burstLimit = 3
+func (s *followStore) resetAutomatedRun(ctx context.Context, o core.BoundOrigin) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM follow_automated_runs WHERE app=? AND team=? AND channel=? AND root=?`, followKey(o)...)
+	return err
+}
+
+// Keep a root's run alive even when the responder chooses silence or the
+// text budget is exhausted. Use processing time so inference latency and
+// out-of-order Slack timestamps cannot turn a live exchange into a quiet gap.
+func (s *followStore) claimAutomatedOutput(ctx context.Context, o core.BoundOrigin, input, status string, now time.Time) (bool, error) {
+	const quietPeriod = 5 * time.Minute
+	const textLimit = 3
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var textAttempts int
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO follow_automated_runs VALUES (?, ?, ?, ?, ?, 0)
+		ON CONFLICT (app, team, channel, root) DO UPDATE SET
+			text_attempts=CASE WHEN last_activity_ms<=? THEN 0 ELSE text_attempts END,
+			last_activity_ms=max(last_activity_ms, excluded.last_activity_ms)
+		RETURNING text_attempts`, append(followKey(o), now.UnixMilli(), now.Add(-quietPeriod).UnixMilli())...).Scan(&textAttempts)
+	if err != nil {
+		return false, fmt.Errorf("slack: update automated follow run: %w", err)
+	}
+	if status == "silent" || (status == "reply" && textAttempts >= textLimit) {
+		return false, tx.Commit()
+	}
 	comparable := input != participantFileNotice && input != participantRichNotice
-	result, err := s.db.ExecContext(ctx, `
-		WITH recent AS (
-			SELECT m.ts, m.input FROM follow_messages m JOIN follow_automated_participants a USING (app, team, event)
-			WHERE m.app=? AND m.team=? AND m.channel=? AND m.root=? AND a.attempted=1
-				AND m.ts BETWEEN ? AND ?
-		)
+	result, err := tx.ExecContext(ctx, `
 		UPDATE follow_automated_participants SET attempted=1
-		WHERE app=? AND team=? AND event=? AND attempted=0
-			AND NOT EXISTS (SELECT 1 FROM recent WHERE ? AND lower(input)=lower(?))
-			AND (SELECT count(*) FROM recent WHERE ts BETWEEN ? AND ?) < ?`,
-		append(followKey(o), slackTimestampOffset(o.Timestamp, -time.Minute), slackTimestampOffset(o.Timestamp, time.Minute),
-			o.App, o.Team, o.Event, comparable, input, slackTimestampOffset(o.Timestamp, -burstWindow),
-			slackTimestampOffset(o.Timestamp, burstWindow), burstLimit)...)
+		WHERE app=? AND team=? AND event=? AND attempted=0 AND NOT EXISTS (
+			SELECT 1 FROM follow_messages m JOIN follow_automated_participants a USING (app, team, event)
+			WHERE m.app=? AND m.team=? AND m.channel=? AND m.root=? AND a.attempted=1
+				AND m.ts BETWEEN ? AND ? AND ? AND lower(m.input)=lower(?)
+		)`, append(append([]any{o.App, o.Team, o.Event}, followKey(o)...),
+		slackTimestampOffset(o.Timestamp, -time.Minute), slackTimestampOffset(o.Timestamp, time.Minute), comparable, input)...)
 	if err != nil {
 		return false, fmt.Errorf("slack: claim automated follow output: %w", err)
 	}
 	count, err := result.RowsAffected()
-	return count == 1, err
+	if err != nil {
+		return false, err
+	}
+	if count == 1 && status == "reply" {
+		if _, err := tx.ExecContext(ctx, `UPDATE follow_automated_runs SET text_attempts=text_attempts+1
+			WHERE app=? AND team=? AND channel=? AND root=?`, followKey(o)...); err != nil {
+			return false, fmt.Errorf("slack: count automated text attempt: %w", err)
+		}
+	}
+	return count == 1, tx.Commit()
 }
 
 // A transport notice has a verified receipt but supplies no model history.

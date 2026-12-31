@@ -59,9 +59,6 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 	}
 	var chats []string
 	if raw, exists := opts["thread_follow_bot_chats"]; exists {
-		if hermes != nil {
-			return nil, errors.New("slack: a shared chat pool can only be paired with a loopback text responder")
-		}
 		switch values := raw.(type) {
 		case []any:
 			for _, value := range values {
@@ -85,7 +82,7 @@ func parseFollowConfig(opts map[string]any, policy *mentionPolicy) (*followConfi
 			}
 			used[chat] = true
 		}
-		if base == "" && model == "" {
+		if base == "" && model == "" && hermes == nil {
 			return &followConfig{enabled: enabled, database: path, sharedChats: chats}, nil
 		}
 	}
@@ -510,6 +507,12 @@ func (r *followRuntime) respond(turn followTurn) {
 	if channelErr != nil || actorErr != nil || !channel || !actor {
 		return
 	}
+	if turn.automated == nil && (turn.delegated == nil || turn.delegated.app == "") {
+		if err := r.store.resetAutomatedRun(ctx, o); err != nil {
+			slog.Warn("slack: automated follow run could not be reset")
+		}
+	}
+	startedAt := time.Now()
 	var status, text string
 	var notice bool
 	if turn.seed {
@@ -554,9 +557,13 @@ func (r *followRuntime) respond(turn followTurn) {
 		status, text, err = r.answer(inference, turn)
 		stop()
 	}
-	if err != nil {
+	inferenceFailed := err != nil
+	if inferenceFailed {
 		slog.Warn("slack: follow inference unavailable")
-		return
+		if turn.automated == nil {
+			return
+		}
+		status = "silent"
 	}
 
 	gate.Lock()
@@ -570,8 +577,8 @@ func (r *followRuntime) respond(turn followTurn) {
 	if ok, err := r.allowedChannel(send, o, internal); err != nil || !ok {
 		return
 	}
-	if turn.automated != nil && status != "silent" {
-		allowed, err := r.store.claimAutomatedOutput(send, o, turn.input)
+	if turn.automated != nil {
+		allowed, err := r.store.claimAutomatedOutput(send, o, turn.input, status, startedAt)
 		if err != nil {
 			slog.Warn("slack: automated follow output guard unavailable")
 			return
@@ -579,6 +586,9 @@ func (r *followRuntime) respond(turn followTurn) {
 		if !allowed {
 			status = "silent"
 		}
+	}
+	if inferenceFailed {
+		return
 	}
 	switch status {
 	case "silent", "thanks", "informational":
