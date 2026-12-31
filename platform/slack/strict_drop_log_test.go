@@ -223,7 +223,7 @@ func TestStrictSlackFutureAdmission(t *testing.T) {
 					input, _ := p.delegatedInput(data)
 					return input.delegated != nil
 				case "follow":
-					_, ok := follow.followInput(data, payload)
+					_, ok := follow.participantInput(data, payload)
 					return ok
 				default:
 					_, _, reason := p.strictInput(data, false)

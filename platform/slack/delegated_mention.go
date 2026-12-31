@@ -19,6 +19,24 @@ type delegatedSender struct {
 	botID string
 }
 
+type slackSenderEvent struct {
+	Type, Subtype, User, Team, Channel, Text string
+	ChannelType                              string          `json:"channel_type"`
+	App                                      string          `json:"app_id"`
+	Bot                                      string          `json:"bot_id"`
+	Timestamp                                string          `json:"ts"`
+	Thread                                   string          `json:"thread_ts"`
+	UserTeam                                 string          `json:"user_team"`
+	SourceTeam                               string          `json:"source_team"`
+	BotProfile                               json.RawMessage `json:"bot_profile"`
+	Edited                                   json.RawMessage `json:"edited"`
+	Upload                                   bool            `json:"upload"`
+	Files                                    json.RawMessage `json:"files"`
+	Attachments                              json.RawMessage `json:"attachments"`
+	Blocks                                   json.RawMessage `json:"blocks"`
+	Hidden                                   bool            `json:"hidden"`
+}
+
 // delegatedInput consumes callbacks claiming a delegated identity before any
 // platform handler can submit them to the owner-capable engine.
 func (p *Platform) delegatedInput(data slackevents.EventsAPIEvent) (followInput, bool) {
@@ -27,23 +45,7 @@ func (p *Platform) delegatedInput(data slackevents.EventsAPIEvent) (followInput,
 	if !ok || cb.InnerEvent == nil {
 		return followInput{}, false
 	}
-	var event struct {
-		Type, Subtype, User, Team, Channel, Text string
-		ChannelType                              string          `json:"channel_type"`
-		App                                      string          `json:"app_id"`
-		Bot                                      string          `json:"bot_id"`
-		Timestamp                                string          `json:"ts"`
-		Thread                                   string          `json:"thread_ts"`
-		UserTeam                                 string          `json:"user_team"`
-		SourceTeam                               string          `json:"source_team"`
-		BotProfile                               json.RawMessage `json:"bot_profile"`
-		Edited                                   json.RawMessage `json:"edited"`
-		Upload                                   bool            `json:"upload"`
-		Files                                    json.RawMessage `json:"files"`
-		Attachments                              json.RawMessage `json:"attachments"`
-		Blocks                                   json.RawMessage `json:"blocks"`
-		Hidden                                   bool            `json:"hidden"`
-	}
+	var event slackSenderEvent
 	if json.Unmarshal(*cb.InnerEvent, &event) != nil {
 		return followInput{}, false
 	}

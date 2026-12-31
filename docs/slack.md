@@ -459,9 +459,22 @@ Channel turns suppress agent progress and interactive permission prompts.
 Tools already authorized by the agent remain available. Use the owner DM for
 interactive approvals and media output.
 
-Within a followed root, same-workspace human replies enter a durable FIFO
-without a mention. Different roots run independently for text-only follow-up
-turns, and owner DMs use the existing engine. An explicit owner mention
+Within an active, eligible internal root, ordinary replies enter a durable
+FIFO. This includes guests and automated senders, even when a bot event has
+only Slack app or bot IDs. Replies can mention other users or omit mentions
+entirely. The responder uses the message text and can receive an inert
+indication of a file-only or rich-content-only message. It does not receive
+attachment IDs, private URLs, attachment contents, or block actions. Direct mentions of the bot still
+require the existing owner, guest, or app authorization.
+
+The adapter evaluates automated replies through the shared responder with
+the originating Slack identity. OrcaBot is instructed to handle them without
+initiating tool use or requesting owner approval. Rapid repeats of the same
+automated text in a root are still evaluated. A repeat within one minute of a
+visible response attempt settles silently, including after restart or an
+uncertain delivery. The bot's own message echoes
+only register follow state. Different roots run independently, and owner DMs
+use the existing engine. An explicit owner mention
 continues to use the owner agent, so that agent's own concurrency and Home
 session constraints still apply. OrcaBot serializes turns within one verified
 Home, including overlapping owner mentions and DMs to that Home. Use `@bot /unfollow` in the thread to revoke

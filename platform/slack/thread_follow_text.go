@@ -74,6 +74,9 @@ func (r *followRuntime) answer(ctx context.Context, turn followTurn) (string, st
 	} else {
 		attribution = "Slack user " + turn.origin.User
 	}
+	if sender := turn.automated; sender != nil {
+		attribution = strings.TrimSpace("Automated Slack sender " + sender.app + " " + sender.botID + " " + turn.origin.User)
+	}
 	payload, err := json.Marshal(struct {
 		Trigger string          `json:"trigger"`
 		History []followContext `json:"same_channel_history,omitempty"`

@@ -564,3 +564,78 @@ func TestSharedThreadHistoryExcludesOtherRootsAndPriorEpoch(t *testing.T) {
 		t.Fatalf("mismatched shared context: %+v, %v", history, err)
 	}
 }
+
+func TestAutomatedParticipantIdentityAndLoopWindowSurviveRestart(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "threads.db")
+	root := core.BoundOrigin{App: "ATEST", Team: "TTEST", Channel: "CTEST", Thread: "1000000000.000001", Timestamp: "1000000000.000002"}
+	store, unlock, err := startFollowStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeStore := func() {
+		if err := store.db.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := unlock(); err != nil {
+			t.Error(err)
+		}
+	}
+	open := true
+	t.Cleanup(func() {
+		if open {
+			closeStore()
+		}
+	})
+	if err := store.activateFromBotReply(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	sender := delegatedSender{app: "AFIXTURE", botID: "BFIXTURE"}
+	const input = "matching fixture message"
+	admit := func(event, timestamp string) {
+		t.Helper()
+		o := root
+		o.Event, o.Timestamp = event, timestamp
+		if ok, err := store.admitTurn(ctx, followInput{origin: o, text: input, automated: &sender}); !ok || err != nil {
+			t.Fatalf("admit %s: %t, %v", event, ok, err)
+		}
+	}
+	reserve := func(event string) followTurn {
+		t.Helper()
+		turn, ok, err := store.reserve(ctx, root)
+		if !ok || err != nil || turn.origin.Event != event || turn.origin.User != "" ||
+			turn.automated == nil || *turn.automated != sender {
+			t.Fatalf("reserve %s: %+v, %t, %v", event, turn, ok, err)
+		}
+		return turn
+	}
+	admit("EVFIRST", "1000000001.000001")
+	admit("EVREPEAT", "1000000030.000001")
+	admit("EVLATER", "1000007201.000001")
+	first := reserve("EVFIRST")
+	if ok, err := store.claimAutomatedOutput(ctx, first.origin, first.input); !ok || err != nil {
+		t.Fatalf("initial output: %t, %v", ok, err)
+	}
+	closeStore()
+	open = false
+	store, unlock, err = startFollowStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open = true
+	repeat := reserve("EVREPEAT")
+	if ok, err := store.claimAutomatedOutput(ctx, repeat.origin, repeat.input); ok || err != nil {
+		t.Fatalf("rapid repeat after uncertain delivery: %t, %v", ok, err)
+	}
+	if err := store.completeSilent(ctx, repeat.origin); err != nil {
+		t.Fatal(err)
+	}
+	later := reserve("EVLATER")
+	if ok, err := store.claimAutomatedOutput(ctx, later.origin, later.input); !ok || err != nil {
+		t.Fatalf("independent later message: %t, %v", ok, err)
+	}
+}

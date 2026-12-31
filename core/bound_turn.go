@@ -14,6 +14,7 @@ type BoundOrigin struct {
 type SharedReplyOrigin struct {
 	BoundOrigin
 	SenderApp, SenderBot string
+	Automated            bool
 }
 
 // SharedReply takes a platform-authorized text request and an explicit chat pool.
