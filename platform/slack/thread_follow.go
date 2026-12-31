@@ -300,19 +300,26 @@ func (s *followStore) markDelegatedPost(ctx context.Context, o core.BoundOrigin)
 	return nil
 }
 
-// Suppress repeated automated text on this root within a minute of an
-// earlier visible attempt. Persist the claim before any Slack side effect
-// so an uncertain post or reaction does not reset the guard on restart.
+// Claim the visible output before contacting Slack. Repeated text is limited
+// for a minute. A short root-wide burst budget also catches changing text
+// and opaque rich/file messages while leaving isolated exchanges alone.
 func (s *followStore) claimAutomatedOutput(ctx context.Context, o core.BoundOrigin, input string) (bool, error) {
+	const burstWindow = 10 * time.Second
+	const burstLimit = 3
+	comparable := input != participantFileNotice && input != participantRichNotice
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE follow_automated_participants SET attempted=1
-		WHERE app=? AND team=? AND event=? AND attempted=0 AND NOT EXISTS (
-			SELECT 1 FROM follow_messages m JOIN follow_automated_participants a USING (app, team, event)
+		WITH recent AS (
+			SELECT m.ts, m.input FROM follow_messages m JOIN follow_automated_participants a USING (app, team, event)
 			WHERE m.app=? AND m.team=? AND m.channel=? AND m.root=? AND a.attempted=1
 				AND m.ts BETWEEN ? AND ?
-				AND lower(m.input)=lower(?)
-		)`, append(append([]any{o.App, o.Team, o.Event}, followKey(o)...),
-		slackTimestampOffset(o.Timestamp, -time.Minute), slackTimestampOffset(o.Timestamp, time.Minute), input)...)
+		)
+		UPDATE follow_automated_participants SET attempted=1
+		WHERE app=? AND team=? AND event=? AND attempted=0
+			AND NOT EXISTS (SELECT 1 FROM recent WHERE ? AND lower(input)=lower(?))
+			AND (SELECT count(*) FROM recent WHERE ts BETWEEN ? AND ?) < ?`,
+		append(followKey(o), slackTimestampOffset(o.Timestamp, -time.Minute), slackTimestampOffset(o.Timestamp, time.Minute),
+			o.App, o.Team, o.Event, comparable, input, slackTimestampOffset(o.Timestamp, -burstWindow),
+			slackTimestampOffset(o.Timestamp, burstWindow), burstLimit)...)
 	if err != nil {
 		return false, fmt.Errorf("slack: claim automated follow output: %w", err)
 	}

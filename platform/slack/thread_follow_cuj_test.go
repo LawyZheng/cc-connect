@@ -119,6 +119,7 @@ type followFixture struct {
 	unblockRevoking                                      sync.Once
 	unblock                                              sync.Once
 	inference                                            chan string
+	automatedUserForeign                                 atomic.Bool
 	sequence                                             atomic.Int64
 	metadataSeen, metadataRelease, postSeen, postRelease chan struct{}
 	base                                                 time.Time
@@ -165,10 +166,11 @@ func (f *followFixture) handle(w http.ResponseWriter, req *http.Request) {
 	case "/users.info":
 		user := req.FormValue("user")
 		team := "TTEST"
-		if user == "UFOREIGN" {
+		if user == "UFOREIGN" || user == "UFOREIGNBOT" || (user == "UFLIPBOT" && f.automatedUserForeign.Load()) {
 			team = "TOUTSIDE"
 		}
-		write(map[string]any{"ok": true, "user": map[string]any{"id": user, "team_id": team, "is_bot": user == "UAPP"}})
+		write(map[string]any{"ok": true, "user": map[string]any{"id": user, "team_id": team,
+			"is_bot": user == "UAPP" || user == "UFOREIGNBOT" || user == "UFLIPBOT"}})
 	case "/bots.info":
 		bot := req.FormValue("bot")
 		app, user := "ASENDER", "UAPP"
@@ -268,8 +270,12 @@ func (f *followFixture) handle(w http.ResponseWriter, req *http.Request) {
 			text += "\r\nsecond line"
 		case "thanks":
 			action, text = "thanks", ""
-		case "read this":
+		case "read this", participantFileNotice, participantRichNotice:
 			action, text = "informational", ""
+		case "<@UOWNER> fixture status":
+			text = "fixture status reply"
+		case "distinct app question":
+			text = "second app answer"
 		case "ambient aside":
 			action, text = "silent", ""
 		case "invalid tool":
@@ -1243,8 +1249,6 @@ func testDelegatedReplyEcho(t *testing.T, f *followFixture, opts map[string]any,
 func TestCUJ_S10_SlackFollowEvaluatesParticipants(t *testing.T) {
 	f := newFollowFixture(t)
 	opts := f.options()
-	delete(opts, "thread_follow_model_url")
-	delete(opts, "thread_follow_model")
 	opts["thread_follow_bot_chats"] = []string{
 		"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
 		"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
@@ -1257,10 +1261,6 @@ func TestCUJ_S10_SlackFollowEvaluatesParticipants(t *testing.T) {
 		history:         make(chan []core.SharedExchange, 16),
 		answer: func(_ context.Context, input string) (string, error) {
 			switch input {
-			case "<@UOWNER> fixture status":
-				return "fixture status reply", nil
-			case "distinct app question":
-				return "second app answer", nil
 			case "thanks":
 				return core.SharedReplyThanks, nil
 			case "[File shared]":
@@ -1290,8 +1290,20 @@ func TestCUJ_S10_SlackFollowEvaluatesParticipants(t *testing.T) {
 			t.Fatalf("unexpected participant origin: %+v", o)
 		}
 	}
+	assertSafe := func(trigger string) {
+		t.Helper()
+		var request struct {
+			Trigger string `json:"trigger"`
+			Sender  string `json:"verified_sender"`
+		}
+		payload := followWait(t, f.inference)
+		if err := json.Unmarshal([]byte(payload), &request); err != nil || request.Trigger != trigger ||
+			request.Sender != "Automated Slack sender AFIXTURE BFIXTURE" {
+			t.Fatalf("wrong tool-free request: %q, %v", payload, err)
+		}
+	}
 	send(2, 1, "EVPARTBOT", "", "<@UOWNER> fixture status", bot)
-	assertOrigin("EVPARTBOT", "", "AFIXTURE", "BFIXTURE")
+	assertSafe("<@UOWNER> fixture status")
 	f.post("CONE", f.timestamp(1), "fixture status reply")
 	waitFollowState(t, p, f.timestamp(2), "confirmed")
 	if err := engine.Stop(); err != nil {
@@ -1300,13 +1312,27 @@ func TestCUJ_S10_SlackFollowEvaluatesParticipants(t *testing.T) {
 	_ = socket.Close()
 	p, _, socket = f.connect(opts, agent)
 	send(2, 1, "EVPARTDUP", "", "<@UOWNER> fixture status", bot)
-	send(3, 1, "EVPARTDISTINCT", "", "distinct app question", bot)
-	assertOrigin("EVPARTDISTINCT", "", "AFIXTURE", "BFIXTURE")
+	profileBot := map[string]any{"subtype": "bot_message", "user": nil, "bot_profile": map[string]any{"id": "BFIXTURE", "app_id": "AFIXTURE", "team_id": "TTEST"}}
+	send(3, 1, "EVPARTDISTINCT", "", "distinct app question", profileBot)
+	assertSafe("distinct app question")
 	f.post("CONE", f.timestamp(1), "second app answer")
 	waitFollowState(t, p, f.timestamp(3), "confirmed")
 	send(4, 1, "EVPARTLOOP", "", "<@UOWNER> fixture status", bot)
-	assertOrigin("EVPARTLOOP", "", "AFIXTURE", "BFIXTURE")
+	assertSafe("<@UOWNER> fixture status")
 	waitFollowState(t, p, f.timestamp(4), "confirmed")
+	// A distinct reaction fits the burst budget. Varying rich/file replies
+	// still reach inference after that budget is exhausted.
+	send(17, 1, "EVPARTBOTTHANKS", "", "thanks", bot)
+	assertSafe("thanks")
+	waitFollowState(t, p, f.timestamp(17), "confirmed")
+	botFile := map[string]any{"subtype": "file_share", "app_id": "AFIXTURE", "bot_id": "BFIXTURE", "user": nil,
+		"files": []any{map[string]any{"id": "FFIXTURE"}}}
+	send(18, 1, "EVPARTBOTFILE", "", "", botFile)
+	assertSafe(participantFileNotice)
+	waitFollowState(t, p, f.timestamp(18), "confirmed")
+	send(19, 1, "EVPARTBOTRICH", "", "", bot)
+	assertSafe(participantRichNotice)
+	waitFollowState(t, p, f.timestamp(19), "confirmed")
 	send(5, 1, "EVPARTGUEST", "UGUEST", "thanks", nil)
 	assertOrigin("EVPARTGUEST", "UGUEST", "", "")
 	waitFollowState(t, p, f.timestamp(5), "confirmed")
@@ -1342,8 +1368,13 @@ func TestCUJ_S10_SlackFollowEvaluatesParticipants(t *testing.T) {
 	waitFollowState(t, p, f.timestamp(15), "revoked")
 	send(16, 1, "EVPARTREVOKED", "", "automated follow-up", bot)
 	var count int
-	if err := p.follow.store.db.QueryRow("SELECT count(*) FROM follow_messages WHERE ts>=? AND state<>'revoked'", f.timestamp(8)).Scan(&count); err != nil || count != 0 {
+	if err := p.follow.store.db.QueryRow("SELECT count(*) FROM follow_messages WHERE ts BETWEEN ? AND ? AND state<>'revoked'", f.timestamp(8), f.timestamp(16)).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("negative control admitted: count=%d, err=%v", count, err)
+	}
+	select {
+	case o := <-agent.requests:
+		t.Fatalf("unexpected shared-pool request: %+v", o)
+	default:
 	}
 	f.auditMu.Lock()
 	defer f.auditMu.Unlock()
@@ -1360,7 +1391,77 @@ func TestCUJ_S10_SlackFollowEvaluatesParticipants(t *testing.T) {
 	if firstReplies != 1 {
 		t.Errorf("rapid automated repeat produced %d total replies, want 1", firstReplies)
 	}
-	if outputs[f.timestamp(5)] != "+1" || outputs[f.timestamp(6)] != "heavy_check_mark" {
+	if outputs[f.timestamp(5)] != "+1" || outputs[f.timestamp(6)] != "heavy_check_mark" ||
+		outputs[f.timestamp(17)] != "+1" || outputs[f.timestamp(18)] != "" || outputs[f.timestamp(19)] != "" {
 		t.Fatalf("missing participant reactions: %v", outputs)
+	}
+}
+
+func TestCUJ_S11_SlackAutomationRevalidatesIdentityBeforeInference(t *testing.T) {
+	f := newFollowFixture(t)
+	p, _, socket := f.connect(f.options(), &followTestAgent{prompts: make(chan string, 8)})
+	f.send(socket, 1, 0, "EVGUARDSEED", "CONE", "UOWNER", "<@UBOT> seed", "app_mention")
+	f.post("CONE", f.timestamp(1), "owner tool final")
+	waitFollowState(t, p, f.timestamp(1), "confirmed")
+	f.send(socket, 2, 1, "EVGUARDWAIT", "CONE", "UCOWORKER", "stall", "message")
+	followWait(t, f.stalled)
+	_ = followWait(t, f.inference)
+	bot := map[string]any{"subtype": "bot_message", "bot_id": "BFIXTURE", "app_id": "AFIXTURE"}
+	send := func(seq int64, id, user string, fields map[string]any) {
+		t.Helper()
+		f.ack(socket, f.write(socket, seq, 1, id, "CONE", user, "thanks", "message", fields))
+	}
+	send(3, "EVGUARDFLIP", "UFLIPBOT", bot)
+	waitFollowState(t, p, f.timestamp(3), "queued")
+	f.automatedUserForeign.Store(true)
+	send(4, "EVGUARDFOREIGN", "UFOREIGNBOT", bot)
+	send(5, "EVGUARDHUMAN", "UOWNER", bot)
+	send(6, "EVGUARDEMPTY", "", nil)
+	send(7, "EVGUARDPROFILESELF", "", map[string]any{"subtype": "bot_message",
+		"bot_profile": map[string]any{"id": "BTEST", "app_id": "ATEST", "team_id": "TTEST"}})
+	send(8, "EVGUARDPROFILECONFLICT", "", map[string]any{"subtype": "bot_message", "bot_id": "BFIXTURE",
+		"bot_profile": map[string]any{"id": "BOTHER", "app_id": "AFIXTURE", "team_id": "TTEST"}})
+	send(9, "EVGUARDATTACHMENT", "UCOWORKER", map[string]any{"attachments": []any{map[string]any{
+		"blocks": []any{map[string]any{"type": "section", "fields": []any{
+			map[string]any{"type": "mrkdwn", "text": "<@UBOT> thanks"},
+		}}},
+	}}})
+	f.unblock.Do(func() { close(f.release) })
+	f.post("CONE", f.timestamp(1), "follow reply: stall")
+	waitFollowState(t, p, f.timestamp(3), "uncertain")
+	send(10, "EVGUARDVALID", "UAPP", bot)
+	waitFollowState(t, p, f.timestamp(10), "confirmed")
+	if prompt := followWait(t, f.inference); !strings.Contains(prompt, "Automated Slack sender AFIXTURE BFIXTURE UAPP") {
+		t.Fatalf("verified app did not reach the tool-free responder: %s", prompt)
+	}
+	var count int
+	if err := p.follow.store.db.QueryRow("SELECT count(*) FROM follow_messages WHERE ts BETWEEN ? AND ?",
+		f.timestamp(4), f.timestamp(9)).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("negative control admitted: count=%d, err=%v", count, err)
+	}
+}
+
+func TestCUJ_S12_SlackAutomationWithoutToolFreeResponderStaysSilent(t *testing.T) {
+	f := newFollowFixture(t)
+	opts := f.options()
+	delete(opts, "thread_follow_model_url")
+	delete(opts, "thread_follow_model")
+	opts["thread_follow_bot_chats"] = []string{"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}
+	agent := &sharedFollowAgent{
+		followTestAgent: &followTestAgent{prompts: make(chan string, 8)},
+		requests:        make(chan core.SharedReplyOrigin, 8),
+		history:         make(chan []core.SharedExchange, 8),
+	}
+	p, _, socket := f.connect(opts, agent)
+	f.send(socket, 1, 0, "EVSAFESEED", "CONE", "UOWNER", "<@UBOT> seed", "app_mention")
+	f.post("CONE", f.timestamp(1), "owner tool final")
+	waitFollowState(t, p, f.timestamp(1), "confirmed")
+	bot := map[string]any{"subtype": "bot_message", "bot_id": "BFIXTURE", "app_id": "AFIXTURE", "user": nil}
+	f.ack(socket, f.write(socket, 2, 1, "EVSAFEAUTOMATION", "CONE", "", "routine status update", "message", bot))
+	waitFollowState(t, p, f.timestamp(2), "confirmed")
+	f.send(socket, 3, 1, "EVSAFEHUMAN", "CONE", "UCOWORKER", "routine status update", "message")
+	f.post("CONE", f.timestamp(1), "Fixture completed the routine update.")
+	if o := followWait(t, agent.requests); o.Event != "EVSAFEHUMAN" {
+		t.Fatalf("automation reached the native shared pool: %+v", o)
 	}
 }

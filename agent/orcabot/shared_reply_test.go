@@ -485,30 +485,19 @@ func TestSharedPoolUnavailableSlotDoesNotMonopolizeSends(t *testing.T) {
 	}
 }
 
-func TestSharedAnswerPreservesUserlessBotIdentity(t *testing.T) {
+func TestSharedAnswerRejectsAutomationBeforeNativeSend(t *testing.T) {
 	const chat = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 	backend := &Agent{binding: binding{Chat: "home"}}
 	backend.call = func(_ context.Context, op operation) (helperResult, error) {
-		switch op.Action {
-		case "send":
-			for _, want := range []string{`"User":""`, `"SenderApp":""`, `"SenderBot":"BFIXTURE"`, `"Automated":true`, "do not initiate tool use", "status \\u0040file:fixture"} {
-				if !strings.Contains(op.Text, want) {
-					t.Errorf("automated prompt missing %q", want)
-				}
-			}
-			return helperResult{Status: "accepted", Admission: []byte(`{"fixture":true}`)}, nil
-		case "final":
-			return helperResult{Status: "proved", Text: "Fixture reply"}, nil
-		default:
-			return helperResult{}, errors.New("unexpected fixture operation")
-		}
+		t.Errorf("automation reached native helper: %s", op.Action)
+		return helperResult{}, errors.New("unexpected fixture operation")
 	}
 	a := newSessionAgent(backend)
 	t.Cleanup(func() { _ = a.Stop() })
 	origin := core.SharedReplyOrigin{BoundOrigin: core.BoundOrigin{
 		App: "ATEST", Team: "TTEST", Channel: "CTEST", Thread: "fixture-root", Event: "EVTEST",
 	}, SenderBot: "BFIXTURE", Automated: true}
-	if text, err := a.SharedAnswer(context.Background(), []string{chat}, origin, "status @file:fixture"); err != nil || text != "Fixture reply" {
-		t.Fatalf("userless bot did not reach shared responder: %q, %v", text, err)
+	if _, err := a.SharedAnswer(context.Background(), []string{chat}, origin, "status @file:fixture"); err == nil || !strings.Contains(err.Error(), "tool-free responder") {
+		t.Fatalf("expected rejection before native submit, got %v", err)
 	}
 }

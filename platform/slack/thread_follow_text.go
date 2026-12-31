@@ -63,19 +63,18 @@ func (r *followRuntime) selectFollowHistory(ctx context.Context, turn followTurn
 func (r *followRuntime) answer(ctx context.Context, turn followTurn) (string, string, error) {
 	var selected []followContext
 	var attribution string
-	if turn.delegated == nil {
+	if turn.automated == nil && turn.delegated == nil {
 		var err error
 		selected, err = r.selectFollowHistory(ctx, turn)
 		if err != nil {
 			return "", "", err
 		}
-	} else if turn.delegated.app != "" {
+	} else if turn.automated == nil && turn.delegated.app != "" {
 		attribution = "Slack app " + turn.delegated.app + ", bot user " + turn.origin.User
+	} else if sender := turn.automated; sender != nil {
+		attribution = strings.TrimSpace("Automated Slack sender " + sender.app + " " + sender.botID + " " + turn.origin.User)
 	} else {
 		attribution = "Slack user " + turn.origin.User
-	}
-	if sender := turn.automated; sender != nil {
-		attribution = strings.TrimSpace("Automated Slack sender " + sender.app + " " + sender.botID + " " + turn.origin.User)
 	}
 	payload, err := json.Marshal(struct {
 		Trigger string          `json:"trigger"`

@@ -81,56 +81,103 @@ func (r *followRuntime) participantInput(data slackevents.EventsAPIEvent, payloa
 		text: text, participant: true, automated: sender}, true
 }
 
-// A rendered Slack mention also stays on the strict route when the fallback
-// text omits it. Do not extract block text or actions for inference.
+// Rendered mentions and malformed render containers cannot enter the ordinary
+// participant route. The content is inspected only for routing.
 func directParticipantMention(event slackSenderEvent, bot string) bool {
 	tagged := func(text string) bool {
 		return strings.Contains(text, "<@"+bot+">") || strings.Contains(text, "<@"+bot+"|")
 	}
-	if tagged(event.Text) {
-		return true
-	}
-	var blocks []any
-	if json.Unmarshal(event.Blocks, &blocks) != nil {
-		return false
-	}
-	var mentions func(any) bool
-	mentions = func(node any) bool {
+	var renderedMention func(any, int) bool
+	renderedMention = func(node any, depth int) bool {
+		if depth > 64 {
+			return true
+		}
 		switch value := node.(type) {
 		case map[string]any:
-			if value["type"] == "user" && value["user_id"] == bot {
-				return true
+			if value["type"] == "user" {
+				user, ok := value["user_id"].(string)
+				if !ok || user == bot {
+					return true
+				}
 			}
-			if text, ok := value["text"].(string); value["type"] == "mrkdwn" && ok && tagged(text) {
-				return true
+			for key, child := range value {
+				switch key {
+				case "blocks", "elements", "fields", "attachments":
+					items, ok := child.([]any)
+					if child != nil && (!ok || renderedMention(items, depth+1)) {
+						return true
+					}
+				case "rows":
+					rows, ok := child.([]any)
+					if child != nil && !ok {
+						return true
+					}
+					for _, row := range rows {
+						cells, ok := row.([]any)
+						if !ok || renderedMention(cells, depth+1) {
+							return true
+						}
+					}
+				case "accessory", "text", "title", "pretext", "fallback", "footer", "author_name", "value":
+					switch child.(type) {
+					case nil, string, map[string]any:
+						if renderedMention(child, depth+1) {
+							return true
+						}
+					default:
+						return true
+					}
+				}
 			}
-			return mentions(value["elements"]) || mentions(value["text"]) || mentions(value["fields"])
 		case []any:
-			return slices.ContainsFunc(value, mentions)
+			for _, item := range value {
+				object, ok := item.(map[string]any)
+				if !ok || renderedMention(object, depth+1) {
+					return true
+				}
+			}
+		case string:
+			return tagged(value)
 		}
 		return false
 	}
-	return mentions(blocks)
+	if tagged(event.Text) {
+		return true
+	}
+	for _, raw := range []json.RawMessage{event.Blocks, event.Attachments} {
+		var nodes []any
+		if presentJSON(raw) && (json.Unmarshal(raw, &nodes) != nil || renderedMention(nodes, 0)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Platform) participantSender(event slackSenderEvent, team string) (*delegatedSender, bool) {
-	if (event.User != "" && (!validPolicyID(event.User, "UW") || event.User == p.mentionBot)) ||
-		(event.App != "" && (!validPolicyID(event.App, "A") || event.App == p.mentions.app)) ||
-		(event.Bot != "" && (!validPolicyID(event.Bot, "B") || event.Bot == p.mentionBotID)) {
-		return nil, false
-	}
-	if presentJSON(event.BotProfile) {
+	hasProfile := len(event.BotProfile) != 0 && string(event.BotProfile) != "null"
+	if hasProfile {
 		var profile struct {
 			ID   string `json:"id"`
 			App  string `json:"app_id"`
 			Team string `json:"team_id"`
 		}
-		if json.Unmarshal(event.BotProfile, &profile) != nil || (profile.ID != "" && profile.ID != event.Bot) ||
-			(profile.App != "" && profile.App != event.App) || (profile.Team != "" && profile.Team != team) {
+		if json.Unmarshal(event.BotProfile, &profile) != nil || (profile.ID != "" && event.Bot != "" && profile.ID != event.Bot) ||
+			(profile.App != "" && event.App != "" && profile.App != event.App) || (profile.Team != "" && profile.Team != team) {
 			return nil, false
 		}
+		if event.Bot == "" {
+			event.Bot = profile.ID
+		}
+		if event.App == "" {
+			event.App = profile.App
+		}
 	}
-	if event.App != "" || event.Bot != "" || event.Subtype == "bot_message" || presentJSON(event.BotProfile) {
+	if (event.User != "" && (!validPolicyID(event.User, "UW") || event.User == p.mentionBot)) ||
+		(event.App != "" && (!validPolicyID(event.App, "A") || event.App == p.mentions.app)) ||
+		(event.Bot != "" && (!validPolicyID(event.Bot, "B") || event.Bot == p.mentionBotID)) {
+		return nil, false
+	}
+	if event.App != "" || event.Bot != "" || event.Subtype == "bot_message" || hasProfile {
 		return &delegatedSender{app: event.App, botID: event.Bot}, event.User != "" || event.App != "" || event.Bot != ""
 	}
 	return nil, event.User != ""
